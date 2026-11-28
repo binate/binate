@@ -24,14 +24,18 @@ import "pkg/stdx/slices"
 // A lenCheck is an operand typed by its head, to be checked in full later: the
 // operand, its head type, the declaration context it was evaluated in, the block
 // scopes around it -- a function literal's, in a package variable's initializer --
-// with the symbols each had then (frozen), and how many captures each function
-// literal around it had (captures, for ctx's capture frames).
+// with the symbols each had then (frozen), how many captures each function literal
+// around it had (captures, for ctx's capture frames), the state an instance's build
+// sets (build, check_len_head_build.bn), and the layout frame it was queued in
+// (frame: its Serial, 0 for none).
 type lenCheck struct {
 	e        @ast.Expr
 	head     @types.Type
 	ctx      declContext
 	frozen   @[]frozenScope
 	captures @[]int
+	build    lenBuildState
+	frame    int
 }
 
 // A frozenScope is a block scope and the symbols it had at a point.
@@ -75,19 +79,23 @@ func newLenHeadState() @lenHeadState {
 // lenOperandType returns the type of `len`'s operand e in an array length, not an
 // identifier nor a string literal: its head type while the batch's declarations are
 // resolved (lenChecksQueue), e checked later -- one that is no array is no constant
-// length, which the length reports; else e checked now.  A head of the error type
-// whose error its resolution reported is the operand's type: nothing more is reported
-// about it.
+// length, which the length reports; else e checked now.  A head of the error type is
+// the operand's type, nothing more reported about it, when its error is reported: by
+// its resolution, or before it -- the same error is not reported again, as when the
+// cycle a result type is part of is found once and the type resolved again.  One
+// that a placeholder leaves so, with nothing reported, is checked as one with no head.
 func lenOperandType(c @Checker, e @ast.Expr) @types.Type {
 	if !lenChecksQueue(c) {
 		return checkDimOperand(c, e)
 	}
-	var before checkMark = markChecks(c)
+	var before placeholderMark = markPlaceholders(c)
 	var h @types.Type = initHeadType(c, e)
-	if h != nil && isErrType(h) && checksSince(c, before) {
+	if h != nil && isErrType(h) && (checksSince(c, before.checks) || !placeholderSince(c, before)) {
 		return h
 	}
 	if h != nil && !isErrType(h) {
+		var seen typeVisits
+		collectHeadChain(c, h, &seen)
 		queueLenCheck(c, e, h)
 		return h
 	}
@@ -98,41 +106,26 @@ func lenOperandType(c @Checker, e @ast.Expr) @types.Type {
 }
 
 // lenChecksQueue reports whether an operand typed by its head is checked later: the
-// batch is collecting or resolving a declaration, at its top level or in a function
-// literal there (a capture frame open) -- not in a scope of its own another way, as
-// a method's signature copied onto an instance is, which copies the methods it
-// selects as it is resolved; not in an instance's build or a generic's declaration
-// resolved abstractly -- and its operands are not checked yet.
+// batch is collecting or resolving a declaration, in a scope where operands wait
+// (lenQueueRoot), in a resolution that does not wait for a layout to be done again,
+// and its operands are not checked yet.  While an instance's signature is derived,
+// the copies of its declarations it resolves are checked again with the instance
+// (definingInstanceResult, instanceMethodResult), so their operands are checked at
+// once -- but an instance it builds is kept, and its operands wait as any build's.
 func lenChecksQueue(c @Checker) bool {
 	var b @DeclBatch = c.Batch
 	if b == nil || b.LenHeads.Drained || b.LenHeads.AtOnce > 0 || c.BuildingIfaceScope ||
-			c.Generics.Speculative || c.Generics.DerivingInstanceSig {
-		return false
-	}
-	if c.Instances != nil && len(c.Instances.Populating) > 0 {
+			c.Generics.Speculative {
 		return false
 	}
 	if !b.Collecting && b.DeclStarts.Len() == 0 {
 		return false
 	}
-	return c.Scope != nil && (c.Scope.Level == SCOPE_PACKAGE || inLiteralBody(c))
-}
-
-// inLiteralBody reports whether the current scope is in the body of the innermost
-// function literal being checked, within the package's top level: from it, the
-// block scopes lead to the literal's body before any package's scope (a generic
-// alias's target, resolved in a scope over its own package's, is not).
-func inLiteralBody(c @Checker) bool {
-	if len(c.CaptureStack) == 0 {
+	var root int = lenQueueRoot(c)
+	if root == lenRootNone || resolutionWaits(c) {
 		return false
 	}
-	var body @Scope = c.CaptureStack[len(c.CaptureStack) - 1].BodyScope
-	for s := c.Scope; s != nil && s.Level == 0; s = s.Parent {
-		if s == body {
-			return true
-		}
-	}
-	return false
+	return !c.Generics.DerivingInstanceSig || root == lenRootBuild
 }
 
 // queueLenCheck queues the operand e, typed by its head h, to be checked in full in
@@ -159,7 +152,45 @@ func queueLenCheck(c @Checker, e @ast.Expr, h @types.Type) {
 	for i := 0; i < len(c.CaptureStack); i++ {
 		k.captures = slices.Append[int](k.captures, len(c.CaptureStack[i].LitDecl.Captures))
 	}
+	k.build = captureLenBuildState(c)
+	k.frame = innermostFrameSerial(c)
 	s.Checks.Push(k)
+}
+
+// collectHeadChain collects, as a literal's type is (collectPendingType), the types of
+// the batch that collection has not reached along the head type t's chain to the
+// array whose length the length reads -- an alias's target, a named type's
+// underlying type, a `readonly` type's element -- entering each once (seen): in an
+// instance's build, which the walk that resolves what a declaration reads ahead does
+// not go through.  Not the array's element type, whose layout the length does not
+// read (builtin.len).
+func collectHeadChain(c @Checker, t @types.Type, seen *typeVisits) {
+	if !collectingTypes(c) {
+		return
+	}
+	for t != nil && seen.enter(t) {
+		if t.Kind == types.TYP_NAMED {
+			if collectPendingType(c, t) {
+				return
+			}
+			t = t.Underlying
+		} else if t.Kind == types.TYP_ALIAS {
+			t = t.Target
+		} else if t.Kind == types.TYP_READONLY {
+			t = t.Elem
+		} else {
+			return
+		}
+	}
+}
+
+// placeholderSince reports whether, since m, a placeholder was read, or left an
+// array length or a constant without a value.
+func placeholderSince(c @Checker, m placeholderMark) bool {
+	var b @DeclBatch = c.Batch
+	return b != nil &&
+			(len(b.PlaceholderReads) > m.reads || len(b.PoisonedBy) > m.poisons ||
+					len(b.PendingReads) > m.pending)
 }
 
 // judgeHeadlessReads reports, for an operand with no head of the array length at
@@ -183,9 +214,10 @@ func judgeHeadlessReads(c @Checker, m placeholderMark, depth int) {
 }
 
 // drainLenChecks checks in full each operand typed by its head, in the context it
-// was evaluated in, now that every declaration of the batch has its type; from then
-// on an operand is checked at once.  Its type is its head's (the spec defines it so),
-// or the error type with its error reported: anything else is an internal error.
+// was evaluated in -- an instance's build's too -- now that every declaration of
+// the batch has its type; from then on an operand is checked at once.  Its type is
+// its head's (the spec defines it so), or the error type with its error reported:
+// anything else is an internal error.
 func drainLenChecks(c @Checker) {
 	var b @DeclBatch = c.Batch
 	if b == nil {
@@ -197,12 +229,14 @@ func drainLenChecks(c @Checker) {
 		var k lenCheck = s.Checks.Get(i)
 		var saved declContext = currentDeclContext(c)
 		leavePackageDecl(c, k.ctx)
+		var savedBuild lenBuildState = enterLenBuildState(c, k.build)
 		c.UntypedNonConst = nil
 		freezeScopes(k.frozen, true)
 		var t @types.Type = checkExpr(c, k.e)
 		freezeScopes(k.frozen, false)
 		requireFittingNewCaptures(c, k)
 		finalizeUntypedNonConst(c)
+		leaveLenBuildState(c, k.build, savedBuild)
 		leavePackageDecl(c, saved)
 		if !isErrType(t) && !t.Identical(k.head) {
 			panic("internal error: a len operand's type differs from its head's")

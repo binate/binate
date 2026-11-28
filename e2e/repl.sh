@@ -2167,6 +2167,53 @@ func f() int { testing.Println(7); return 41 }
 variable x resolved
 > "
 
+# --- A prompt import resolves the declarations parked on the name it binds, as a
+# declaration does: a variable and a function resolve, and one that then fails to
+# check stays parked, its error shown -- the error is not the import's, so the
+# unit goes on (the 7 prints). ---
+run_repl "pending-resolves-on-prompt-import" \
+"import \"pkg/builtins/testing\"
+var x replpa.T
+func f() int { return replpa.F() + 10 }
+var y int = replpa.F() + true
+import \"pkg/replpa\"; testing.Println(7)
+x.A = 5
+testing.Println(x.Get(), f())
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> variable x parked (pending: replpa)
+> function f parked (pending: replpa)
+> variable y parked (pending: replpa)
+> 7
+package pkg/replpa loaded
+variable x resolved
+function f resolved
+variable y still parked (it does not check)
+<repl>:1:24: arithmetic op requires numeric operands
+> > 5 11
+> "
+
+# --- A generic type named through a package not imported yet waits on the
+# package's name too, not the type's, so the import resolves it. ---
+run_repl "pending-generic-type-resolves-on-prompt-import" \
+"import \"pkg/builtins/testing\"
+var c replgen.Cell[int]
+func get(x *replgen.Cell[bool]) bool { return x.Get() }
+import \"pkg/replgen\"
+c = replgen.MkCell(4)
+testing.Println(c.Get())
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> variable c parked (pending: replgen)
+> function get parked (pending: replgen)
+> package pkg/replgen loaded
+variable c resolved
+function get resolved
+> > 4
+> "
+
 # --- Case 32 (pending const): a typed const whose value expression
 # references an undefined name parks; defining the missing
 # name resolves it.  Consts are folded at IR-gen time so

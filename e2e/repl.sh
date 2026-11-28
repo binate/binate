@@ -3282,15 +3282,227 @@ variable x resolved
 > 2
 > "
 
-# --- Case 50: redefining a type at the prompt is rejected (a type
-# is identified by its name, so the old type's values could not
-# keep their layout). ---
-run_repl "type-redefinition-rejected" \
-"type T struct { a int }
-type T struct { b int }
+# --- Case 50: a type redefined at the prompt with another definition shadows
+# it: the values and code made before keep the old type, its layout and its
+# methods, and what follows names the new one, which has methods of its own.  An
+# identical redefinition is the type itself.  Both types' runtime names read as
+# written. ---
+run_repl "type-redefinition-shadows" \
+"import \"pkg/builtins/testing\"
+type T struct { a int }
+func (t T) Get() int { return t.a }
+var o T = T{a: 1}
+type T struct { a int }
+type T struct { b int; c int }
+func (t T) Get() int { return t.b + t.c }
+var n T = T{b: 2, c: 3}
+testing.Println(o.Get())
+testing.Println(n.Get())
+import \"pkg/builtins/reflect\"
+testing.Println(reflect.TypeOf(&o).Name)
+testing.Println(reflect.TypeOf(&n).Name)
 " \
 "$BANNER
-> > <repl>:1:1: cannot redefine type T
+> package pkg/builtins/testing loaded
+> > > > > warning: type T shadowed (incompatible definition); existing values and code keep the old type
+> > > 1
+> 5
+> package pkg/builtins/reflect loaded
+> main.T
+> main.T
+> "
+
+# --- A struct with a managed field shadowed: each definition's values keep
+# their own layout and helpers, and a value of the old type is no value of the
+# new one -- the diagnostic names the old type as shadowed. ---
+run_repl "type-redefinition-shadows-managed" \
+"import \"pkg/builtins/testing\"
+type B struct { s @[]char }
+var o B = B{s: \"old\"}
+type B struct { n int; s @[]char }
+var n B = B{n: 2, s: \"new\"}
+testing.Println(o.s)
+testing.Println(n.s)
+var m B = o
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > warning: type B shadowed (incompatible definition); existing values and code keep the old type
+> > old
+> new
+> <repl>:1:11: cannot assign B (shadowed) to B
+> "
+
+# --- A type with an impl shadowed: the old impl stays the old type's (its values
+# box and dispatch as before), and the new type has none until it declares its
+# own -- a boxing of a new value parks on it, as for any session type, and a
+# function declared before takes the new type through it. ---
+run_repl "type-redefinition-shadows-impls" \
+"import \"pkg/builtins/testing\"
+interface Sizer { Size() int }
+type Crate struct { n int }
+func (b *Crate) Size() int { return b.n }
+impl *Crate : Sizer
+var b Crate
+b.n = 4
+var s *Sizer = &b
+func total(x *Sizer) int { return x.Size() + 1 }
+type Crate struct { n int; k int }
+var c Crate
+c.n = 5
+var t *Sizer = &c
+func (b *Crate) Size() int { return b.n * 100 }
+impl *Crate : Sizer
+var u *Sizer = &c
+testing.Println(s.Size())
+testing.Println(total(&b))
+testing.Println(u.Size())
+testing.Println(total(&c))
+testing.Println(t.Size())
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > > > > > > > warning: type Crate shadowed (incompatible definition); existing values and code keep the old type
+> > > variable t parked (pending: Crate:Sizer)
+> > variable t resolved
+> > 4
+> 5
+> 500
+> 501
+> 500
+> "
+
+# --- A type redefinition that parks is waited for by a declaration typed after it,
+# which then takes the new type; the REPL warns of the shadow as the redefinition
+# resolves, and a value of the old type is no value of the new one. ---
+run_repl "type-redefinition-waited-for" \
+"import \"pkg/builtins/testing\"
+type T struct { a int }
+var o T = T{a: 1}
+type T struct { pad int; a int; u U }
+func g(t T) int { return t.a + h() }
+func h() int { return 1 }
+type U int
+var n T
+n.a = 5
+testing.Println(g(n))
+n = o
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > type T parked (pending: U)
+> function g parked (pending: h, T)
+> > type T resolved
+warning: type T shadowed (incompatible definition); existing values and code keep the old type
+function g resolved
+> > > 6
+> <repl>:1:5: cannot assign T (shadowed) to T
+> "
+
+# --- A use of a method the new type does not have yet parks, as for any session
+# type, and resolves when the method is declared. ---
+run_repl "type-redefinition-forward-method" \
+"import \"pkg/builtins/testing\"
+type T struct { a int }
+func (t T) M() int { return t.a }
+type T struct { n int }
+func gt(t T) int { return t.M() }
+func (t T) M() int { return t.n * 2 }
+var vt T = T{n: 21}
+testing.Println(gt(vt))
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > warning: type T shadowed (incompatible definition); existing values and code keep the old type
+> function gt parked (pending: T.M)
+> function gt resolved
+> > 42
+> "
+
+# --- A diagnostic naming two shadowed versions of a type numbers them among the
+# session's definitions; an instance of a shadowed type names it so. ---
+run_repl "type-redefinition-versions" \
+"type Bx[X any] struct { v X }
+type T struct { a int }
+var o1 T
+var b1 Bx[T]
+type T struct { b int }
+var o2 T
+type T struct { c int }
+o2 = o1
+var b3 Bx[T] = b1
+" \
+"$BANNER
+> > > > > warning: type T shadowed (incompatible definition); existing values and code keep the old type
+> > warning: type T shadowed (incompatible definition); existing values and code keep the old type
+> <repl>:1:6: cannot assign T (shadowed #1) to T (shadowed #2)
+> <repl>:1:16: cannot assign Bx[T (shadowed)] to Bx[T]
+> "
+
+# --- A type group typed at the prompt is its members typed one per line: a member
+# reads the bindings before the later members, so U, read with the old T, is U as it
+# was, and only T is shadowed. ---
+run_repl "type-redefinition-group-in-order" \
+"import \"pkg/builtins/testing\"
+type T struct { a int }
+type U struct { t T }
+type ( U struct { t T }; T struct { a int; b int } )
+var u U
+u.t.a = 1
+testing.Println(u.t.a)
+u.t.b = 2
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > warning: type T shadowed (incompatible definition); existing values and code keep the old type
+> > > 1
+> <repl>:1:5: undefined: b
+> "
+
+# --- A definition retyped as it was -- an instance of another package's generic, a
+# function value -- is the type itself: nothing is shadowed. ---
+run_repl "type-redefinition-identical" \
+"import \"pkg/builtins/testing\"
+import \"pkg/std/containers/vec\"
+type V struct { v @vec.Vec[int]; f *func(int) int }
+var o V
+type V struct { v @vec.Vec[int]; f *func(int) int }
+var n V = o
+testing.Println(1)
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> package pkg/std/containers/vec loaded
+> > > > > 1
+> "
+
+# --- A parked redefinition resolves in one group with the method and impl typed
+# after it, which are the new type's. ---
+run_repl "type-redefinition-retried-group" \
+"import \"pkg/builtins/testing\"
+interface Sizer { Size() int }
+type Crate struct { n int }
+func (b *Crate) Size() int { return b.n }
+impl *Crate : Sizer
+type Crate struct { n int; k int; u U }
+func (b *Crate) Size() int { return b.n * 100 }
+impl *Crate : Sizer
+type U int
+var c Crate
+c.n = 3
+var s *Sizer = &c
+testing.Println(s.Size())
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > > > type Crate parked (pending: U)
+> method Crate.Size parked (pending: Crate)
+> impl *Crate : Sizer parked (pending: Crate)
+> type Crate resolved
+warning: type Crate shadowed (incompatible definition); existing values and code keep the old type
+method Crate.Size resolved
+impl *Crate : Sizer resolved
+> > > > 300
 > "
 
 # --- Case 51: an interface and an impl declared at the prompt: a boxed

@@ -1,0 +1,370 @@
+package "pkg/binate/check"
+
+import "pkg/binate/ast"
+import "pkg/binate/buf"
+import "pkg/binate/constval"
+import "pkg/binate/types"
+import "pkg/stdx/slices"
+
+// A REPL type declaration over a type the session's name is bound to, from an earlier
+// input, whose definition is another (an incompatible redefinition) shadows it: the
+// name is bound to a new named type with an internal name (types.ReplShadowName),
+// which the declaration's definition fills as it fills a forward declaration's, and
+// the old type stays what it is for the values and code that have it -- its methods,
+// its impls, every name it is registered and emitted under.  The session keeps the
+// old binding as a version (noteRebinding), so a generic declared before resolves the
+// name to it.  A definition identical to the type's is the type itself: nothing
+// changes.  The new type starts with no methods and no impls; the declarations that
+// follow name it.
+//
+// The name is rebound as the declarations' type names are registered
+// (shadowRedefinedTypes), before any of the declarations checked with it reads a
+// name, so each of them -- an impl collected first, a type laid out on demand --
+// reads the new type.  So whether a definition is the type's is decided without
+// resolving it, by lookups alone (typeExprIs): resolving it with the name bound to the
+// old type would leave what the resolution makes -- instances, their deferred
+// constraint checks, errors -- about a type the declaration does not name.
+
+// shadowableSessionType reports whether a type declaration at the prompt may shadow
+// sym, the binding its name has: the REPL session's binding, from an earlier input,
+// of a type a declaration can redefine (redefinableSessionType).
+func shadowableSessionType(c @Checker, sym @Symbol) bool {
+	if sym == nil || sym.Kind != types.SYM_TYPE || sym.IsTypeArg { return false }
+	var s @Scope = c.Repl.Session
+	if s == nil || !c.Repl.AllowRedef || !same(c.Scope, s) || !same(s.LookupLocal(sym.Name), sym) {
+		return false
+	}
+	if sym.Gen == 0 || sym.Gen > c.Repl.InputGen { return false }
+	return redefinableSessionType(sym.Type)
+}
+
+// redefinableSessionType reports whether t, a session type, is one a type declaration
+// may redefine: a complete type -- a named struct, or a named type with its
+// underlying -- that is neither an alias nor an instance of a generic.
+func redefinableSessionType(t @types.Type) bool {
+	if t == nil { return false }
+	if t.Kind == types.TYP_STRUCT { return len(t.Name) > 0 }
+	return t.Kind == types.TYP_NAMED && t.Underlying != nil && t.InstDecl == nil
+}
+
+// redefinesType reports whether d is a type declaration that may redefine a session
+// type: one that defines a type, neither an alias nor generic nor a forward declaration.
+func redefinesType(d @ast.Decl) bool {
+	return d.Kind == ast.DECL_TYPE && !d.IsAlias && !d.IsForward && len(d.TypeParams) == 0 &&
+			d.TypeRef != nil && !isBlank(d.Name)
+}
+
+// shadowRedefinedTypes binds the name of each of decls' type declarations over a
+// session type it may shadow (shadowableSessionType) to a new type
+// (shadowSessionType), unless its definition is the type's (sameTypeDefinition) --
+// read with each other such declaration's name meaning what it is bound to, and no
+// name decls' other declarations bind read at all.  As a definition that names one
+// of them reads another type once that one shadows, the others are read again until
+// none shadows.
+func shadowRedefinedTypes(c @Checker, decls *[]@ast.Decl) {
+	var found @[]@ast.Decl
+	var olds @[]@types.Type
+	found, olds = redefiningTypeDecls(c, decls, found, olds)
+	if len(found) == 0 { return }
+	var noNames @[]@[]char
+	var batch @[]@[]char = batchNames(decls, found, noNames)
+	var shadowed @[]bool = make_slice(bool, len(found))
+	var changed bool = true
+	for changed {
+		changed = false
+		for i := 0; i < len(found); i++ {
+			if shadowed[i] || sameTypeDefinition(c, found[i], olds[i], batch) { continue }
+			_ = shadowSessionType(c, found[i])
+			shadowed[i] = true
+			changed = true
+		}
+	}
+}
+
+// redefiningTypeDecls appends to found each of decls' type declarations -- a group's
+// members included -- over a session type it may shadow, and to olds that type.
+func redefiningTypeDecls(c @Checker, decls *[]@ast.Decl, found @[]@ast.Decl,
+		olds @[]@types.Type) (@[]@ast.Decl, @[]@types.Type) {
+	for i := 0; i < len(decls); i++ {
+		var d @ast.Decl = decls[i]
+		if d.Kind == ast.DECL_GROUP {
+			found, olds = redefiningTypeDecls(c, d.Decls, found, olds)
+		} else if redefinesType(d) {
+			var sym @Symbol = c.Scope.LookupLocal(d.Name)
+			if shadowableSessionType(c, sym) {
+				found = slices.Append[@ast.Decl](found, d)
+				olds = slices.Append[@types.Type](olds, sym.Type)
+			}
+		}
+	}
+	return found, olds
+}
+
+// shadowSessionType binds the name of the type declaration d to a new named type with
+// no definition yet, under the internal name of the generation checking d, and
+// returns its symbol: d's definition fills it (collectTypeDecl), its references to the
+// name reaching the new type.  The new type is the next definition of the name
+// (Type.ReplVersion).
+func shadowSessionType(c @Checker, d @ast.Decl) @Symbol {
+	var old @types.Type = c.Scope.LookupLocal(d.Name).Type
+	if old.ReplVersion == 0 { old.ReplVersion = 1 }
+	var named @types.Type = types.MakeNamedType(types.ReplShadowName(c.Repl.Session.CurGen, d.Name))
+	named.Pkg = buf.CopyStr(c.curPkgPath)
+	named.ReplVersion = old.ReplVersion + 1
+	defineType(c.Scope, d.Name, named)
+	return c.Scope.LookupLocal(d.Name)
+}
+
+// errRedefinitionMisread reports, as a compiler bug, a redefinition of a session type
+// that shadowRedefinedTypes read as the type's own definition but that resolved to
+// another (sameResolvedDefinition): kept, the definition written would be dropped.
+func errRedefinitionMisread(c @Checker, d @ast.Decl) {
+	addCheckError(c, d.Pos, buf.Concat(buf.Concat("internal error: the redefinition of type ", d.Name),
+			" was read as the type's own definition but is not (compiler bug)"))
+}
+
+// shadowRead is what a redefinition's definition is read with (typeExprIs): its name,
+// self, meaning old, the session type it is bound to, and the names the other
+// declarations checked with it bind (batch), which it cannot read -- their values
+// are not known before those declarations are.
+type shadowRead struct {
+	self  @[]char
+	old   @types.Type
+	batch @[]@[]char
+}
+
+// batchNames appends to names the name each of decls -- a group's members included --
+// binds, but for found's: a function's, a variable's, a constant's, a type's or an
+// interface's.
+func batchNames(decls *[]@ast.Decl, found *[]@ast.Decl, names @[]@[]char) @[]@[]char {
+	for i := 0; i < len(decls); i++ {
+		var d @ast.Decl = decls[i]
+		if d.Kind == ast.DECL_GROUP {
+			names = batchNames(d.Decls, found, names)
+		} else if len(d.Name) > 0 && !(d.Kind == ast.DECL_FUNC && d.Recv != nil) && !declIn(found, d) {
+			names = slices.Append[@[]char](names, d.Name)
+		}
+	}
+	return names
+}
+
+// declIn reports whether d is one of decls.
+func declIn(decls *[]@ast.Decl, d @ast.Decl) bool {
+	for i := 0; i < len(decls); i++ {
+		if same(decls[i], d) { return true }
+	}
+	return false
+}
+
+// batchBinds reports whether name is one of the names the declarations checked with
+// the redefinition being read bind (shadowRead.batch).
+func batchBinds(r @shadowRead, name *[]readonly char) bool {
+	for i := 0; i < len(r.batch); i++ {
+		if types.CharEq(r.batch[i], name) { return true }
+	}
+	return false
+}
+
+// sameTypeDefinition reports whether the definition of the type declaration d is that
+// of old, the session type its name is bound to, read with batch the names the
+// declarations checked with it bind (shadowRead): a struct literal is old's own struct
+// (ownStruct) -- the same field names, each of the type old's field has -- and any
+// other type expression old's underlying.
+func sameTypeDefinition(c @Checker, d @ast.Decl, old @types.Type, batch @[]@[]char) bool {
+	var r @shadowRead = make(shadowRead)
+	r.self = d.Name
+	r.old = old
+	r.batch = batch
+	var own @types.Type = ownStruct(c, old)
+	if d.TypeRef.Kind == ast.TEXPR_STRUCT {
+		return own != nil && fieldsAre(c, d.TypeRef.Fields, own.Fields, r)
+	}
+	return own == nil && old.Kind == types.TYP_NAMED && typeExprIs(c, d.TypeRef, old.Underlying, r)
+}
+
+// sameResolvedDefinition reports whether def, the type the definition of a
+// redefinition of the session type old resolved to (a struct literal's struct, or
+// another type expression's type), is old's own: its struct's fields, or its
+// underlying.
+func sameResolvedDefinition(c @Checker, def @types.Type, old @types.Type) bool {
+	var own @types.Type = ownStruct(c, old)
+	if def.Kind == types.TYP_STRUCT && own != nil {
+		if len(def.Fields) != len(own.Fields) { return false }
+		for i := 0; i < len(def.Fields); i++ {
+			if !types.CharEq(def.Fields[i].Name, own.Fields[i].Name) ||
+					!def.Fields[i].Type.IdenticalStrict(own.Fields[i].Type) {
+				return false
+			}
+		}
+		return true
+	}
+	return own == nil && old.Kind == types.TYP_NAMED && def.IdenticalStrict(old.Underlying)
+}
+
+// ownStruct returns the struct the declaration of old, a session type, wrote, or nil
+// when it wrote none: old itself, or a named type's underlying named after it.
+func ownStruct(c @Checker, old @types.Type) @types.Type {
+	if old.Kind == types.TYP_STRUCT { return old }
+	var u @types.Type = old.Underlying
+	if u == nil || u.Kind != types.TYP_STRUCT ||
+			!types.CharEq(u.Name, types.QualifyName(c.curPkgPath, old.Name)) {
+		return nil
+	}
+	return u
+}
+
+// typeExprIs reports whether the type expression te, read in the scope being checked
+// as r says (shadowRead), denotes t, as resolveTypeExpr would read it -- by lookups
+// alone, so that reading it leaves nothing behind: no instance made, no error
+// reported, no use recorded.  A part it cannot read so (an array length other than an
+// integer literal or a constant's name, a name the batch binds) does not denote t.
+func typeExprIs(c @Checker, te @ast.TypeExpr, t @types.Type, r @shadowRead) bool {
+	if te == nil || t == nil { return false }
+	var k int = te.Kind
+	if k == ast.TEXPR_PAREN { return typeExprIs(c, te.Base, t, r) }
+	if k == ast.TEXPR_NAMED {
+		var n @types.Type = namedTypeOf(c, te, r)
+		return n != nil && n.Kind != types.TYP_INTERFACE && n.IdenticalStrict(t)
+	}
+	if k == ast.TEXPR_POINTER || k == ast.TEXPR_MANAGED {
+		var managed bool = k == ast.TEXPR_MANAGED
+		var ivk int = types.TYP_INTERFACE_VALUE
+		var pk int = types.TYP_POINTER
+		if managed {
+			ivk = types.TYP_INTERFACE_VALUE_MANAGED
+			pk = types.TYP_MANAGED_PTR
+		}
+		if t.Kind == ivk { return interfaceExprIs(c, te.Base, t.Elem, r) }
+		return t.Kind == pk && typeExprIs(c, te.Base, t.Elem, r)
+	}
+	if k == ast.TEXPR_MANAGED_SLICE || k == ast.TEXPR_SLICE {
+		var sk int = types.TYP_SLICE
+		if k == ast.TEXPR_MANAGED_SLICE { sk = types.TYP_MANAGED_SLICE }
+		return t.Kind == sk && typeExprIs(c, te.Base, t.Elem, r)
+	}
+	if k == ast.TEXPR_ARRAY {
+		return !te.LenInferred && t.Kind == types.TYP_ARRAY && !t.ArrayLenDependent &&
+				arrayLenIs(c, te.Len, t.ArrayLen, r) && typeExprIs(c, te.Base, t.Elem, r)
+	}
+	if k == ast.TEXPR_STRUCT {
+		return t.Kind == types.TYP_STRUCT && len(t.Name) == 0 && fieldsAre(c, te.Fields, t.Fields, r)
+	}
+	if k == ast.TEXPR_CONST {
+		// MakeReadonlyType folds `readonly readonly T` to one readonly.
+		if t.Kind != types.TYP_READONLY || te.Base == nil { return false }
+		if te.Base.Kind == ast.TEXPR_CONST { return typeExprIs(c, te.Base, t, r) }
+		return typeExprIs(c, te.Base, t.Elem, r)
+	}
+	if k == ast.TEXPR_FUNC_VALUE || k == ast.TEXPR_MANAGED_FUNC_VALUE {
+		var fk int = types.TYP_FUNC_VALUE
+		if k == ast.TEXPR_MANAGED_FUNC_VALUE { fk = types.TYP_MANAGED_FUNC_VALUE }
+		return t.Kind == fk && funcValueIs(c, te, t, r)
+	}
+	if k == ast.TEXPR_INSTANTIATE { return t.Kind == types.TYP_NAMED && instanceIs(c, te, t, r) }
+	return false
+}
+
+// interfaceExprIs reports whether te, the base of `*X` / `@X`, names the interface
+// iface (resolveTypeExprAllowInterface's reading): an interface's name, or an
+// instantiation of a generic interface.
+func interfaceExprIs(c @Checker, te @ast.TypeExpr, iface @types.Type, r @shadowRead) bool {
+	if te == nil || iface == nil || iface.Kind != types.TYP_INTERFACE { return false }
+	if te.Kind == ast.TEXPR_INSTANTIATE { return instanceIs(c, te, iface, r) }
+	var i @types.Type = namedTypeOf(c, te, r)
+	return i != nil && i.Kind == types.TYP_INTERFACE && i.IdenticalStrict(iface)
+}
+
+// namedTypeOf returns the type or interface the name te (a TEXPR_NAMED, possibly
+// package-qualified) is bound to, as r reads it, or nil when it names none or one r
+// cannot read (resolveNamedTypeExpr's reading, by lookups alone).
+func namedTypeOf(c @Checker, te @ast.TypeExpr, r @shadowRead) @types.Type {
+	if te == nil || te.Kind != ast.TEXPR_NAMED { return nil }
+	var sym @Symbol
+	if len(te.Pkg) > 0 {
+		var p @Symbol = c.Scope.Lookup(te.Pkg)
+		if p == nil || p.Kind != types.SYM_PKG { return nil }
+		var pkgScope @Scope = lookupPackage(c, p.PkgPath)
+		if pkgScope == nil { return nil }
+		sym = pkgScope.Lookup(te.Name)
+		if sym != nil && sym.IsGeneric { return nil }
+	} else if types.CharEq(te.Name, r.self) {
+		return r.old
+	} else if batchBinds(r, te.Name) {
+		return nil
+	} else {
+		sym = c.Scope.Lookup(te.Name)
+		if sym != nil && isGenericTypePlaceholder(c, sym) { return nil }
+	}
+	if sym == nil || (sym.Kind != types.SYM_TYPE && sym.Kind != types.SYM_INTERFACE) { return nil }
+	return sym.Type
+}
+
+// fieldsAre reports whether the struct fields fds denote fields: the same names, in
+// order, each of the type the field has (typeExprIs).
+func fieldsAre(c @Checker, fds *[]@ast.FieldDecl, fields *[]@types.Field, r @shadowRead) bool {
+	if len(fds) != len(fields) { return false }
+	for i := 0; i < len(fds); i++ {
+		if !types.CharEq(fds[i].Name, fields[i].Name) { return false }
+		if !typeExprIs(c, fds[i].Type, fields[i].Type, r) { return false }
+	}
+	return true
+}
+
+// arrayLenIs reports whether the array length e is n: an integer literal of value n,
+// or the name of an integer constant of value n that the batch does not bind.
+func arrayLenIs(c @Checker, e @ast.Expr, n int64, r @shadowRead) bool {
+	if e == nil { return false }
+	if e.Kind == ast.EXPR_INT_LIT { return cast(int64, parseIntLiteral(e.Name)) == n }
+	if e.Kind != ast.EXPR_IDENT || batchBinds(r, e.Name) { return false }
+	var sym @Symbol = c.Scope.Lookup(e.Name)
+	if sym == nil || sym.Kind != types.SYM_CONST || !sym.HasCVal || sym.CStat != constval.OK ||
+			sym.CVal.IsBool || !sym.CVal.N.FitsSigned(64) {
+		return false
+	}
+	return sym.CVal.N.ToInt64() == n
+}
+
+// funcValueIs reports whether the function-value type expression te denotes the
+// function-value type t's signature: the same parameter and result counts, variadic
+// alike, each of the same type (a variadic parameter's written type its element's).
+func funcValueIs(c @Checker, te @ast.TypeExpr, t @types.Type, r @shadowRead) bool {
+	if len(te.ParamTypes) != len(t.Params) || len(te.ResultTypes) != len(t.Results) { return false }
+	for i := 0; i < len(te.ParamTypes); i++ {
+		var p @types.Param = t.Params[i]
+		var variadic bool = te.VariadicParams && i == len(te.ParamTypes) - 1
+		if p.IsVariadic != variadic { return false }
+		var pt @types.Type = p.Type
+		if variadic {
+			if pt.Kind != types.TYP_SLICE { return false }
+			pt = pt.Elem
+		}
+		if !typeExprIs(c, te.ParamTypes[i], pt, r) { return false }
+	}
+	for i := 0; i < len(te.ResultTypes); i++ {
+		if !typeExprIs(c, te.ResultTypes[i], t.Results[i], r) { return false }
+	}
+	return true
+}
+
+// instanceIs reports whether the instantiation te (`G[A, ...]` or `pkg.G[A, ...]`)
+// denotes t, an instance of a generic type or interface: the generic its head names
+// (resolveTypeInstantiation's lookup), of type arguments the arguments denote.
+func instanceIs(c @Checker, te @ast.TypeExpr, t @types.Type, r @shadowRead) bool {
+	var head @ast.TypeExpr = te.Base
+	if t.InstDecl == nil || head == nil || head.Kind != ast.TEXPR_NAMED { return false }
+	var declPkg @[]char
+	if len(head.Pkg) > 0 {
+		declPkg = resolveQualifiedGenericDeclPkg(c, head.Pkg, head.Name)
+	} else if batchBinds(r, head.Name) {
+		return false
+	}
+	gd, isIface := lookupGenericHead(c, declPkg, head.Name)
+	if gd == nil || isIface != (t.Kind == types.TYP_INTERFACE) ||
+			!same(bit_cast(@ast.Decl, t.InstDecl), gd) || len(te.TypeArgs) != len(t.InstArgs) {
+		return false
+	}
+	for i := 0; i < len(te.TypeArgs); i++ {
+		if !typeExprIs(c, te.TypeArgs[i], t.InstArgs[i], r) { return false }
+	}
+	return true
+}

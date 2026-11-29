@@ -1008,6 +1008,21 @@ testing.Println(helper(3))
 > 6
 > "
 
+# --- An import's name is no value: a prompt declaration reading one as a value is
+# an error, and the session goes on. ---
+run_repl "package-name-not-a-value" \
+"import \"pkg/builtins/testing\"
+var v = testing
+w := testing
+testing.Println(helper(3))
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> <repl>:1:9: testing is a package, not a value
+> <repl>:1:6: testing is a package, not a value
+> 6
+> "
+
 # --- Case 4: multi-line input.  Lines accumulate while brace
 # depth is positive; continuation prompt is `... `; evaluation
 # fires once `}` closes the block.  Output of the loop body

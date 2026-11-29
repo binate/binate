@@ -213,6 +213,22 @@ func MkCell(v int) Cell[int] {
 }
 EOF
 
+# ----- A package importing one that does not exist (pkg/replnosuch), so it never
+# loads. ---
+mkdir -p "$TMP/pkg/replbaddep"
+cat > "$TMP/pkg/replbaddep.bni" <<'EOF'
+package "pkg/replbaddep"
+
+func F() int
+EOF
+cat > "$TMP/pkg/replbaddep/replbaddep.bn" <<'EOF'
+package "pkg/replbaddep"
+
+import "pkg/replnosuch"
+
+func F() int { return replnosuch.G() }
+EOF
+
 # ----- A package whose generic function's body calls into another package
 # that the session never imports — a struct-returning function, a constant and
 # an impl the body upcasts through: the body monomorphized at the prompt needs
@@ -2212,6 +2228,41 @@ testing.Println(c.Get())
 variable c resolved
 function get resolved
 > > 4
+> "
+
+# --- An import after one that failed to load is checked and lowered like any
+# other: the loader's errors from the failed one do not keep its packages out of
+# the load order (pkg/replpa, which the session has not loaded, was never
+# checked, and the session aborted). ---
+run_repl "import-after-failed-import" \
+"import \"pkg/builtins/testing\"
+import \"pkg/replnosuch\"
+import \"pkg/replpa\"
+testing.Println(replpa.F())
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> package \"pkg/replnosuch\" not found
+> package pkg/replpa loaded
+> 1
+> "
+
+# --- A failed import keeps none of the packages it loaded: pkg/replbaddep, whose
+# dependency is missing, is not checked with the next import, and importing it
+# again loads it afresh, failing the same way. ---
+run_repl "failed-import-keeps-no-package" \
+"import \"pkg/builtins/testing\"
+import \"pkg/replbaddep\"
+import \"pkg/replpa\"
+testing.Println(replpa.F())
+import \"pkg/replbaddep\"
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> package \"pkg/replnosuch\" not found
+> package pkg/replpa loaded
+> 1
+> package \"pkg/replnosuch\" not found
 > "
 
 # --- Case 32 (pending const): a typed const whose value expression

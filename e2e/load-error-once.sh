@@ -1,12 +1,12 @@
 #!/bin/sh
-# e2e/load-error-once.sh — No driver repeats a load error by loading again a package a
-# failed load dropped.  A load that reports an error keeps none of the packages it loaded
-# (pkg/binate/loader, finishLoad); a driver that went on loading after it would load such a
-# package afresh and, when the package depends on the failure, fail the same way and repeat
-# the error.  Every driver loads more after the packages it was given -- the implicit
-# dependencies (rt, lang and reflect; bnlint's lang and reflect), and for bnc --test the
-# test runner's own packages -- and each stops loading at the first load that reports an
-# error:
+# e2e/load-error-once.sh — No driver prints a load error more than once.
+#
+# A load that reports an error keeps none of the packages it loaded (pkg/binate/loader,
+# finishLoad); a driver that went on loading after it would load such a package afresh
+# and, when the package depends on the failure, fail the same way and repeat the error.
+# Every driver loads more after the packages it was given -- the implicit dependencies
+# (rt, lang and reflect; bnlint's lang and reflect), and for bnc --test the test runner's
+# own packages -- and each stops loading at the first load that reports an error:
 #   1. bnc, building a program;
 #   2. bnc --test, whose test runner loads pkg/std/errors, then pkg/std/os, which imports
 #      errors;
@@ -20,6 +20,10 @@
 # drops lang, which a driver that went on loading would load again as an implicit
 # dependency.  Step 2's fixture has a pkg/std/errors that does the same, under a test
 # package that imports neither, so its first loads succeed.
+#
+# Within one load, a package that fails is tried once, however many packages import it
+# (pkg/binate/loader, failedLoads): steps 8 (bnc) and 9 (bni) run a program whose two
+# packages both import a missing one.
 #
 # bnc is a gen1 (BUILDER -> gen1); bni, bnlint and step 6's host are built by it, against
 # the tree's own search paths (the fixtures would break their builds).
@@ -268,6 +272,37 @@ fi
 # ----- 7. bnlint -----
 out=$(cd "$SRC" && "$TMP/bnlint" -I "$IFACES" -L "$IMPLS" pkg/e2euser 2>&1)
 check_once "bnlint" $? "$out"
+
+# ----- Steps 8 and 9's fixture: two packages that both import a missing one. -----
+SRC3="$TMP/src3"
+mkdir -p "$SRC3/pkg/e2ea" "$SRC3/pkg/e2eb"
+cat > "$SRC3/main.bn" <<'EOF'
+package "main"
+
+import "pkg/e2ea"
+import "pkg/e2eb"
+
+func main() {}
+EOF
+for p in e2ea e2eb; do
+    cat > "$SRC3/pkg/$p/$p.bn" <<EOF
+package "pkg/$p"
+
+import "pkg/e2emissing"
+EOF
+done
+IFACES3="$("$BINATE_DIR/scripts/binate-paths.sh" --iface --base "$BINATE_DIR" --prepend "$SRC3")"
+IMPLS3="$("$BINATE_DIR/scripts/binate-paths.sh" --impl --base "$BINATE_DIR" --prepend "$SRC3")"
+
+# ----- 8. bnc, two importers -----
+mkdir -p "$TMP/b8"
+out=$(cd "$SRC3" && "$GEN1_BNC" -I "$IFACES3" -L "$IMPLS3" --build-dir "$TMP/b8" \
+    -o "$TMP/prog3" main.bn 2>&1)
+check_once "bnc (two importers)" $? "$out"
+
+# ----- 9. bni, two importers -----
+out=$(cd "$SRC3" && "$TMP/bni" -I "$IFACES3" -L "$IMPLS3" main.bn 2>&1)
+check_once "bni (two importers)" $? "$out"
 
 [ "$FAILS" -eq 0 ] || exit 1
 exit 0

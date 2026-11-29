@@ -3505,6 +3505,105 @@ impl *Crate : Sizer resolved
 > > > > 300
 > "
 
+# --- An interface redefined at the prompt with another method set shadows it: the
+# values and impls made before keep the old interface and dispatch through it, a
+# conversion to the new one waits for an impl of it -- shown by the name written --
+# and a value of the old one is no value of the new, the diagnostic naming the old
+# one as shadowed.  An identical redefinition is the interface itself. ---
+run_repl "interface-redefinition-shadows" \
+"import \"pkg/builtins/testing\"
+interface Shape { Area() int }
+type Sq struct { s int }
+func (q *Sq) Area() int { return q.s * q.s }
+impl *Sq : Shape
+func mk(n int) @Sq { var q @Sq = make(Sq); q.s = n; return q }
+var a @Shape = mk(3)
+interface Shape { Area() int }
+var b @Shape = mk(4)
+testing.Println(a.Area() + b.Area())
+interface Shape { Area() int; Side() int }
+func (q *Sq) Side() int { return q.s }
+var c @Shape = mk(2)
+impl *Sq : Shape
+testing.Println(c.Area() + c.Side())
+testing.Println(a.Area())
+var d @Shape = a
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > > > > > > > 25
+> warning: interface Shape shadowed (incompatible definition); existing impls and values keep the old interface
+> > variable c parked (pending: Sq:Shape)
+> variable c resolved
+> 6
+> 9
+> <repl>:1:16: cannot assign @Shape (shadowed) to @Shape
+> "
+
+# --- An interface declared again as it was, once its parent's name names an
+# interface that shadows the parent, is another interface: it shadows the old one,
+# and the old and new interfaces' values each dispatch through their own. ---
+run_repl "interface-redefinition-parent-shadowed" \
+"import \"pkg/builtins/testing\"
+interface J { A() int }
+interface I : J { B() int }
+type T struct { n int }
+func (t *T) A() int { return t.n }
+func (t *T) B() int { return t.n * 2 }
+impl *T : I
+func mk(n int) @T { var t @T = make(T); t.n = n; return t }
+var x @I = mk(5)
+interface J { A() int; C() int }
+interface I : J { B() int }
+func (t *T) C() int { return 7 }
+impl *T : I
+var y @I = mk(1)
+testing.Println(x.A() + x.B())
+testing.Println(y.A() + y.B() + y.C())
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > > > > > > > warning: interface J shadowed (incompatible definition); existing impls and values keep the old interface
+> warning: interface I shadowed (incompatible definition); existing impls and values keep the old interface
+> > > > 15
+> 10
+> "
+
+# --- An interface redefinition that parks is waited for by the declarations typed
+# after it that name the interface -- an impl, a function -- which then take the new
+# interface; the REPL warns of the shadow as the redefinition resolves, and a value
+# of the old interface keeps dispatching through it. ---
+run_repl "interface-redefinition-waited-for" \
+"import \"pkg/builtins/testing\"
+interface I { M() int }
+type T struct { n int }
+func (t *T) M() int { return t.n }
+impl *T : I
+func mk(n int) @T { var t @T = make(T); t.n = n; return t }
+var o @I = mk(3)
+interface I { M() int; N() U }
+func (t *T) N() U { return 4 }
+impl *T : I
+func g(x @I) int { return x.M() + cast(int, x.N()) }
+type U int
+testing.Println(g(mk(1)))
+testing.Println(o.M())
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > > > > > interface I parked (pending: U)
+> method T.N parked (pending: U)
+> impl *T : I parked (pending: I)
+> function g parked (pending: I)
+> interface I resolved
+warning: interface I shadowed (incompatible definition); existing impls and values keep the old interface
+method T.N resolved
+impl *T : I resolved
+function g resolved
+> 5
+> 3
+> "
+
 # --- Case 51: an interface and an impl declared at the prompt: a boxed
 # value dispatches, in a statement and in a function; a same-signature
 # method redefinition is dispatched to, a shadowing one is not (the impl
@@ -3569,14 +3668,14 @@ testing.Println(g.Get())
 > > > > > > > > 9
 > "
 
-# --- Case 53: an impl missing a method parks on it; a type or an
-# interface is not redefined, and no declaration of another kind takes its
-# name (the checker's and IR-gen's registries identify them by name). ---
+# --- Case 53: an impl missing a method parks on it; an interface's name is not
+# given to a type, nor a type's to an interface, and no declaration of another
+# kind takes either's (the checker's and IR-gen's registries identify them by
+# name). ---
 run_repl "interface-rejections" \
 "interface Sizer { Size() int }
 type Crate struct { n int }
 impl *Crate : Sizer
-interface Sizer { Other() int }
 type Sizer int
 interface Crate { M() }
 const Sizer = 1
@@ -3585,7 +3684,6 @@ func Sizer() {}
 " \
 "$BANNER
 > > > impl *Crate : Sizer parked (pending: Crate.Size)
-> <repl>:1:1: cannot redefine interface Sizer
 > <repl>:1:1: cannot redefine interface Sizer as a type
 > <repl>:1:1: cannot redefine type Crate as an interface
 > <repl>:1:1: cannot redefine interface Sizer as a constant

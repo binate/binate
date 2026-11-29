@@ -3793,20 +3793,56 @@ variable p resolved
 > "
 
 # --- Across kinds, a generic function is not redefined by a type or an interface,
-# nor is a name a generic interface is stashed under, through an import over it. ---
+# nor is a name a generic interface is stashed under. ---
 run_repl "across-kinds-generics-rejected" \
 "func G[X any](x X) X { return x }
 type G struct { a int }
 interface G { M() }
 interface Iter[T any] { Next() T }
-import Iter \"pkg/std/strings\"
 type Iter struct { a int }
 " \
 "$BANNER
 > > <repl>:1:1: cannot redefine function G as a type
 > <repl>:1:1: cannot redefine function G as an interface
-> > package pkg/std/strings loaded
-> <repl>:1:1: cannot redefine interface Iter as a type
+> > <repl>:1:1: cannot redefine interface Iter as a type
+> "
+
+# --- An import at the prompt is rejected where a variable declaration would be:
+# over a name a generic type or interface is stashed under, an alias or a
+# forward-declared type.  A rejected import binds none of its specs (`ok` stays
+# unbound), and the names keep their meaning. ---
+run_repl "import-rejected-where-a-variable-is" \
+"import \"pkg/builtins/testing\"
+interface Iter[T any] { Next() T }
+type Bx[T any] struct { a T }
+type A = int
+type F
+import Iter \"pkg/std/strings\"
+import ( ok \"pkg/std/strings\"; Bx \"pkg/std/strings\" )
+import A \"pkg/std/strings\"
+import F \"pkg/std/strings\"
+var o = ok.NewBuilder()
+var b Bx[int]
+var p *Iter[int]
+type F struct { n int }
+var a A = 3
+var f F
+f.n = 4
+testing.Println(a + b.a + f.n)
+import strs \"pkg/std/strings\"
+var sb = strs.NewBuilder()
+testing.Println(sb.Len())
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > > > <repl>:1:8: cannot redefine interface Iter as an import
+> <repl>:1:32: cannot redefine type Bx as an import
+> <repl>:1:8: cannot redefine type A as an import
+> <repl>:1:8: cannot redefine type F as an import
+> variable o parked (pending: ok)
+> > > > > > > 7
+> package pkg/std/strings loaded
+> > 0
 > "
 
 # --- Case 54: an impl whose type lacks a method parks on it (`C.Size`); a

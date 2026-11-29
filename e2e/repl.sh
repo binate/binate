@@ -3683,27 +3683,130 @@ testing.Println(g.Get())
 > > > > > > > > 9
 > "
 
-# --- Case 53: an impl missing a method parks on it; an interface's name is not
-# given to a type, nor a type's to an interface, and no declaration of another
-# kind takes either's (the checker's and IR-gen's registries identify them by
-# name). ---
-run_repl "interface-rejections" \
-"interface Sizer { Size() int }
+# --- Case 53: a name redefined at the prompt across kinds, a type or an interface on
+# one side, shadows the old binding, with a warning saying why: the values and code
+# made before keep it -- a type's values and methods, an interface's boxes and impls,
+# a variable's global -- and the name means the new binding. ---
+run_repl "across-kinds-shadow" \
+"import \"pkg/builtins/testing\"
+interface Sizer { Size() int }
 type Crate struct { n int }
+func (c *Crate) Size() int { return c.n }
 impl *Crate : Sizer
+func mk(n int) @Crate { var c @Crate = make(Crate); c.n = n; return c }
+var s @Sizer = mk(4)
+var o Crate = Crate{n: 5}
+func size() int { return s.Size() + o.n }
+var Crate int = 10
+const Sizer = 20
+testing.Println(size() + Crate + Sizer)
+var vv int = 1
+func getv() int { return vv }
+type vv struct { a int }
+var x vv = vv{a: 2}
+testing.Println(getv() + x.a)
+interface vv { M() int }
 type Sizer int
-interface Crate { M() }
-const Sizer = 1
-var Crate int
-func Sizer() {}
+var y Sizer = 7
+testing.Println(cast(int, y))
 " \
 "$BANNER
-> > > impl *Crate : Sizer parked (pending: Crate.Size)
-> <repl>:1:1: cannot redefine interface Sizer as a type
-> <repl>:1:1: cannot redefine type Crate as an interface
-> <repl>:1:1: cannot redefine interface Sizer as a constant
-> <repl>:1:1: cannot redefine type Crate as a variable
-> <repl>:1:1: cannot redefine interface Sizer as a function
+> package pkg/builtins/testing loaded
+> > > > > > > > > warning: type Crate shadowed (redeclared as a variable); existing values and code keep the old type
+> warning: interface Sizer shadowed (redeclared as a constant); existing impls and values keep the old interface
+> 39
+> > > warning: variable vv shadowed (redeclared as a type); existing references retain the old variable
+> > 3
+> warning: type vv shadowed (redeclared as an interface); existing values and code keep the old type
+> warning: constant Sizer shadowed; existing references retain the old constant
+> > 7
+> "
+
+# --- A function over a type keeps the type's values and methods for the code made
+# before; a type over a function keeps the function for its callers (a function
+# shadowed by another kind of name gets no warning, as by an import); a type over a
+# name once a type is another type, with its own methods. ---
+run_repl "across-kinds-shadow-functions" \
+"import \"pkg/builtins/testing\"
+type P struct { n int }
+func (p P) Get() int { return p.n }
+var a P = P{n: 3}
+func ga() int { return a.Get() }
+func P() int { return 100 }
+testing.Println(ga() + P())
+func f() int { return 5 }
+func cf() int { return f() }
+type f struct { k int }
+var b f = f{k: 6}
+testing.Println(cf() + b.k)
+type P struct { m int }
+func (p P) Get() int { return p.m * 2 }
+var c P = P{m: 8}
+testing.Println(c.Get() + ga())
+var u int = 1
+func gu() int { return u }
+interface u { M() int }
+testing.Println(gu())
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > > > warning: type P shadowed (redeclared as a function); existing values and code keep the old type
+> 103
+> > > > > 11
+> > > > 19
+> > > warning: variable u shadowed (redeclared as an interface); existing references retain the old variable
+> 1
+> "
+
+# --- A type and an interface redefining variables across kinds that park are
+# waited for by the declarations typed after them that use the name as a type -- a
+# method's receiver, a result, a pointer -- which then take the new type and
+# interface; code written before keeps the variable. ---
+run_repl "across-kinds-waited-for" \
+"import \"pkg/builtins/testing\"
+var vv int = 2
+func gv() int { return vv }
+type vv struct { a U }
+func (x vv) Get() int { return cast(int, x.a) + 1 }
+func mk() vv { var r vv; r.a = 4; return r }
+var u int = 1
+interface u { M() U }
+var p *u
+type U int
+testing.Println(gv() + mk().Get())
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > type vv parked (pending: U)
+> method vv.Get parked (pending: vv)
+> function mk parked (pending: vv)
+> > interface u parked (pending: U)
+> variable p parked (pending: u)
+> type vv resolved
+warning: variable vv shadowed (redeclared as a type); existing references retain the old variable
+method vv.Get resolved
+function mk resolved
+interface u resolved
+warning: variable u shadowed (redeclared as an interface); existing references retain the old variable
+variable p resolved
+> 7
+> "
+
+# --- Across kinds, a generic function is not redefined by a type or an interface,
+# nor is a name a generic interface is stashed under, through an import over it. ---
+run_repl "across-kinds-generics-rejected" \
+"func G[X any](x X) X { return x }
+type G struct { a int }
+interface G { M() }
+interface Iter[T any] { Next() T }
+import Iter \"pkg/std/strings\"
+type Iter struct { a int }
+" \
+"$BANNER
+> > <repl>:1:1: cannot redefine function G as a type
+> <repl>:1:1: cannot redefine function G as an interface
+> > package pkg/std/strings loaded
+> <repl>:1:1: cannot redefine interface Iter as a type
 > "
 
 # --- Case 54: an impl whose type lacks a method parks on it (`C.Size`); a

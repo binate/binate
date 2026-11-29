@@ -1,7 +1,13 @@
 package "pkg/binate/native/common"
 
 import "pkg/binate/ir"
+import "pkg/binate/irdata"
+import "pkg/binate/iriface"
+import "pkg/binate/iropcode"
+import "pkg/binate/mangle"
 import "pkg/binate/types"
+import "pkg/std/containers/table"
+import "pkg/std/containers/vec"
 import "pkg/stdx/slices"
 
 // FuncValueTypeOf returns the type of f's function value: its parameters and
@@ -19,4 +25,137 @@ func FuncValueTypeOf(f @ir.Func) @types.Type {
 		params = slices.Append[@types.Param](params, p)
 	}
 	return types.MakeFuncValueType(params, f.Results)
+}
+
+// funcValueRefs is the list CollectFuncValueRefs builds -- the functions, in order, and
+// each one's func-value type -- with the names listed so far, so a reference is
+// deduplicated in time independent of how many there are.
+type funcValueRefs struct {
+	names @vec.Vec[@[]char]
+	sigs  @vec.Vec[@types.Type]
+	seen  @table.Table[*[]readonly char, bool, irdata.FuncSigHasher, irdata.FuncSigEq]
+}
+
+// add lists name, with the func-value type sig.
+func (r @funcValueRefs) add(name @[]char, sig @types.Type) {
+	r.names.Push(name)
+	r.sigs.Push(sig)
+	r.seen.Put(name, true)
+}
+
+// CollectFuncValueRefs returns the functions a native object defines a (shim, vtable,
+// handle) triple for, in order, each with its func-value type: the module's local
+// IsLinkOnce functions (dtors and copy helpers), whose triple only their defining
+// object emits, so a consumer can dispatch through the handle without a copy of its
+// own; the targets of its OP_FUNC_VALUE references (typed by the instruction) and
+// OP_FUNC_HANDLE references (typed by the target's signature: a target not in the
+// module is defined, with its triple, by another object); its `.bni`-exported
+// functions, own struct dtors and copies and lang's primitive methods, which the
+// package's Functions table refers to by handle; every impl's interface methods, which
+// its vtables refer to by handle (implMethodRefs); and the package's `__Package`
+// accessor, when the module has one.
+func CollectFuncValueRefs(mod @ir.Module) (@[]@[]char, @[]@types.Type) {
+	var r @funcValueRefs = make(funcValueRefs)
+	r.names = vec.New[@[]char]()
+	r.sigs = vec.New[@types.Type]()
+	r.seen = table.NewTable[*[]readonly char, bool, irdata.FuncSigHasher, irdata.FuncSigEq](
+			irdata.FuncSigHasher{}, irdata.FuncSigEq{})
+	// A closure among the IsLinkOnce functions (a method value's wrapper) takes the
+	// signature its OP_FUNC_VALUE carries: its capture parameters come from the
+	// value's data.
+	for i := 0; i < len(mod.Funcs); i++ {
+		var f @ir.Func = mod.Funcs[i]
+		if f.IsExtern || !f.IsLinkOnce { continue }
+		r.add(f.Name, FuncValueTypeOf(f))
+	}
+	for i := 0; i < len(mod.Funcs); i++ {
+		var f @ir.Func = mod.Funcs[i]
+		if f.IsExtern { continue }
+		for j := 0; j < len(f.Blocks); j++ {
+			var blk @ir.Block = f.Blocks[j]
+			for k := 0; k < len(blk.Instrs); k++ {
+				var ins @ir.Instr = blk.Instrs[k]
+				if ins.Op != iropcode.OP_FUNC_VALUE && ins.Op != iropcode.OP_FUNC_HANDLE {
+					continue
+				}
+				if r.seen.Has(ins.StrVal) { continue }
+				var sigTyp @types.Type = types.StripWrappers(ins.Typ)
+				if ins.Op == iropcode.OP_FUNC_HANDLE {
+					sigTyp = LookupFuncValueType(mod, ins.StrVal)
+					if sigTyp == nil { continue }
+				}
+				r.add(ins.StrVal, sigTyp)
+			}
+		}
+	}
+	for i := 0; i < len(mod.Funcs); i++ {
+		var f @ir.Func = mod.Funcs[i]
+		if f.IsExtern && !f.ExternalDef { continue }
+		if !f.Exported && !f.IsStructDtor && !f.IsStructCopy && !f.IsPrimitiveMethod { continue }
+		if r.seen.Has(f.Name) { continue }
+		var sigTyp @types.Type = LookupFuncValueType(mod, f.Name)
+		if sigTyp == nil { continue }
+		r.add(f.Name, sigTyp)
+	}
+	implMethodRefs(mod, r)
+	if mod.PackageAccessorSig != nil {
+		var qn @[]char = mangle.QualifyName(StripQuotes(mod.Name), "__Package")
+		if !r.seen.Has(qn) { r.add(qn, mod.PackageAccessorSig) }
+	}
+	return r.names.Items(), r.sigs.Items()
+}
+
+// implMethodRefs lists in r each impl's interface methods: the raw `__ivt` vtable holds
+// `__handle.<method>` in every method slot of every impl, a generic instantiation's
+// included, so each needs its triple; an impl method on an unexported receiver type is
+// listed by no other pass.  A method whose func-value type cannot be resolved (not in
+// the module) is left out.
+func implMethodRefs(mod @ir.Module, r @funcValueRefs) {
+	for i := 0; i < len(mod.Impls); i++ {
+		var info @irdata.ImplInfo = mod.Impls[i]
+		if info != nil { ifaceMethodRefs(mod, info, info.IfacePkg, info.IfaceName, r) }
+	}
+}
+
+// ifaceMethodRefs lists in r the methods of the impl info for the interface ifacePkg /
+// ifaceName, its parents' first -- the walk the shim vtable's slots follow.
+func ifaceMethodRefs(mod @ir.Module, info @irdata.ImplInfo, ifacePkg *[]readonly char,
+		ifaceName *[]readonly char, r @funcValueRefs) {
+	var parentPkgs @[]@[]char = iriface.IfaceParentPkgs(mod, ifacePkg, ifaceName)
+	var parentNames @[]@[]char = iriface.IfaceParentNames(mod, ifacePkg, ifaceName)
+	for i := 0; i < len(parentPkgs); i++ {
+		ifaceMethodRefs(mod, info, parentPkgs[i], parentNames[i], r)
+	}
+	var ownMethods @[]@[]char = iriface.IfaceOwnMethodNames(mod, ifacePkg, ifaceName)
+	for i := 0; i < len(ownMethods); i++ {
+		var slotName @[]char = iriface.ImplSlotFuncName(mod, info, ownMethods[i])
+		var sigTyp @types.Type = LookupFuncValueType(mod, slotName)
+		if sigTyp != nil && !r.seen.Has(slotName) { r.add(slotName, sigTyp) }
+	}
+}
+
+// LookupFuncValueType returns the func-value type of the module's function qname (the
+// first of that name), from its parameters and results, or nil when the module has no
+// such function.  An extern function is matched: an OP_FUNC_HANDLE to it -- a managed
+// type's dtor declared in an interface-only package, which no object defines -- needs
+// a weak triple of the consumer's own.
+func LookupFuncValueType(mod @ir.Module, qname *[]readonly char) @types.Type {
+	var f @ir.Func = ir.LookupModuleFunc(mod, qname)
+	if f == nil { return nil }
+	var params @[]@types.Param = make_slice(@types.Param, len(f.Params))
+	for j := 0; j < len(f.Params); j++ {
+		var p @types.Param = make(types.Param)
+		p.Name = f.Params[j].Name
+		p.Type = f.Params[j].Typ
+		params[j] = p
+	}
+	return types.MakeFuncValueType(params, f.Results)
+}
+
+// LookupClosureFunc returns the module's function name (the first of that name) when
+// it is a closure, else nil.
+func LookupClosureFunc(mod @ir.Module, name *[]readonly char) @ir.Func {
+	var f @ir.Func = ir.LookupModuleFunc(mod, name)
+	if f == nil || !f.IsClosure { return nil }
+	return f
 }

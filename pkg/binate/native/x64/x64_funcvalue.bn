@@ -1,213 +1,17 @@
 package "pkg/binate/native/x64"
 
-import "pkg/binate/irdata"
-
-import "pkg/binate/ir"
-import "pkg/binate/iriface"
-import "pkg/binate/iropcode"
 import "pkg/binate/mangle"
-import "pkg/binate/native/common"
 import "pkg/binate/types"
 
-// Function-value module-level reference collection and per-function
-// symbol naming for amd64 — port of arm64's collection / naming
-// helpers.  Each OP_FUNC_VALUE / OP_FUNC_HANDLE reference in the module
-// gets a per-function triplet:
+// Function-value per-function symbol naming for amd64.  Each function
+// common.CollectFuncValueRefs lists (an OP_FUNC_VALUE / OP_FUNC_HANDLE
+// target among them) gets a per-function triplet:
 //   <mangled-fn>__shim      ; text: per-shape tail-call wrapper.
 //   <mangled-fn>__vt        ; data: 16-byte {dtor=0, call=shim}.
 //   ___handle.<mangled-fn>  ; data: 16-byte {vtable=__vt, data=0}.
 // The per-shape shim BODY emission lives in x64_funcvalue_shim.bn; the
 // prefix is object-format-driven via symPrefixed so Mach-O gets a
 // leading '_' and ELF stays bare.
-
-// collectFuncValueRefs walks mod for OP_FUNC_VALUE / OP_FUNC_HANDLE
-// references and returns unique (name, fvTyp) pairs.  Cross-module
-// references — those whose qualified function name doesn't resolve
-// in mod.Funcs — are excluded: the defining module's triplet is
-// already in its .o, and the linker resolves the reference cross-TU.
-func collectFuncValueRefs(mod @ir.Module) (@[]@[]char, @[]@types.Type) {
-	var seen @[]@[]char
-	var sigs @[]@types.Type
-	// Pre-pass: emit triplets for every IsLinkOnce function defined
-	// in this TU (dtors + copy helpers from gen_dtor_emit /
-	// gen_copy_emit, marked IsLinkOnce=true).  Without this, only
-	// packages that internally reference their own dtor as an
-	// OP_FUNC_HANDLE would emit the __vt/__handle/__shim triplet —
-	// every consumer would then have to emit its own copy to
-	// dispatch through the handle, which silently collides on
-	// Mach-O strict-symbol semantics.  Mirrors aarch64.bn's
-	// collectFuncValueRefs pre-pass.  The matching consumer-side
-	// skip lives in lookupFuncValueType_x64's IsExtern gate below.
-	// A closure among them (a method value's wrapper) takes the signature its
-	// OP_FUNC_VALUE carries: its capture parameters come from the value's data.
-	for i := 0; i < len(mod.Funcs); i++ {
-		var f @ir.Func = mod.Funcs[i]
-		if f.IsExtern { continue }
-		if !f.IsLinkOnce { continue }
-		var fvTyp @types.Type = common.FuncValueTypeOf(f)
-		seen = appendCharSlice(seen, f.Name)
-		sigs = appendTypePtr(sigs, fvTyp)
-	}
-	for i := 0; i < len(mod.Funcs); i++ {
-		var f @ir.Func = mod.Funcs[i]
-		if f.IsExtern { continue }
-		for j := 0; j < len(f.Blocks); j++ {
-			var blk @ir.Block = f.Blocks[j]
-			for k := 0; k < len(blk.Instrs); k++ {
-				var ins @ir.Instr = blk.Instrs[k]
-				if ins.Op != iropcode.OP_FUNC_VALUE && ins.Op != iropcode.OP_FUNC_HANDLE {
-					continue
-				}
-				var dup bool = false
-				for s := 0; s < len(seen); s++ {
-					if charEqFV(seen[s], ins.StrVal) {
-						dup = true
-						break
-					}
-				}
-				if dup { continue }
-				var sigTyp @types.Type = types.StripWrappers(ins.Typ)
-				if ins.Op == iropcode.OP_FUNC_HANDLE {
-					sigTyp = lookupFuncValueType_x64(mod, ins.StrVal)
-					if sigTyp == nil { continue }
-				}
-				seen = appendCharSlice(seen, ins.StrVal)
-				sigs = appendTypePtr(sigs, sigTyp)
-			}
-		}
-	}
-	// Force-emit: add every .bni-exported, non-extern function so its
-	// triple is emitted even when nothing references it as a function
-	// value: the per-package Functions table's Value field symrefs
-	// @__handle.<exported fn>, which must be a defined symbol.  Mirrors
-	// codegen's addExportedFuncsToSeen.
-	// Dedups by f.Name (the form OP_FUNC_HANDLE stores); a func with no
-	// synthesizable func-value type is skipped.
-	for i := 0; i < len(mod.Funcs); i++ {
-		var f @ir.Func = mod.Funcs[i]
-		if f.IsExtern && !f.ExternalDef { continue }
-		// + own-package struct dtors (IsStructDtor), copies (IsStructCopy), + lang's primitive methods
-		// (ir.Func.IsPrimitiveMethod), injectable when native-only.
-		if !f.Exported && !f.IsStructDtor && !f.IsStructCopy && !f.IsPrimitiveMethod { continue }
-		var dup bool = false
-		for s := 0; s < len(seen); s++ {
-			if charEqFV(seen[s], f.Name) {
-				dup = true
-				break
-			}
-		}
-		if dup { continue }
-		var sigTyp @types.Type = lookupFuncValueType_x64(mod, f.Name)
-		if sigTyp == nil { continue }
-		seen = appendCharSlice(seen, f.Name)
-		sigs = appendTypePtr(sigs, sigTyp)
-	}
-	// Force-emit: add every NON-generic impl's interface-method references so
-	// the per-function triple backing each `@__handle.<method>` the parallel
-	// `__ivtshim` vtable (emitOneImplShimVtable) references is emitted.  An iface
-	// impl method on an UNEXPORTED receiver type (e.g. errors.errorImpl.Error)
-	// is not reached by the .bni-exported force-emit loop above, so without this
-	// its handle dangles as an undefined symbol at link time.  Mirrors the LLVM
-	// addImplMethodsToSeen / addIfaceMethodsToSeen in emit_funcvals_dtor.bn.
-	seen, sigs = collectImplMethodRefs_x64(mod, seen, sigs)
-	// Force-emit the synthesized __Package accessor's triple so the
-	// per-package Functions table's __Package self-entry has a defined
-	// __handle to point at.  Keyed on the FQ <pkg>.__Package (like every
-	// other entry): FuncName mangles the dotted name to the function symbol
-	// for <pkg>.__Package, matching the descriptor's accessor and the
-	// self-entry's Value.  No-op when reflect wasn't loaded for this
-	// module (PackageAccessorSig nil) — then the table omits __Package.
-	if mod.PackageAccessorSig != nil {
-		var qn @[]char = mangle.QualifyName(common.StripQuotes(mod.Name), "__Package")
-		var dupP bool = false
-		for s := 0; s < len(seen); s++ {
-			if charEqFV(seen[s], qn) { dupP = true; break }
-		}
-		if !dupP {
-			seen = appendCharSlice(seen, qn)
-			sigs = appendTypePtr(sigs, mod.PackageAccessorSig)
-		}
-	}
-	return seen, sigs
-}
-
-// collectImplMethodRefs_x64 appends each impl's interface-method references to
-// `seen` + `sigs` so collectFuncValueRefs emits their (shim, vt, handle) triples.
-// The raw @__ivt vtable (emitOneImplVtable, useHandles=true) holds
-// @__handle.<method> in EVERY method slot for EVERY impl; without this pre-pass
-// those handles dangle as undefined symbols (an iface impl method on an unexported
-// receiver type is not reached by the .bni-exported force-emit loop).  Mirrors the
-// LLVM addImplMethodsToSeen in emit_funcvals_dtor.bn.
-//
-// Unlike the parallel @__ivtshim vtable / the descriptor Vtables table (both gated
-// non-generic, because a bytecode importer re-lowers its own copy of a generic
-// instantiation), this is NOT gated: emitOneImplVtable emits the raw @__ivt for
-// generic-instantiation impls too, so their method handles must exist.  A generic-
-// inst method whose func-value type can't be resolved (not in mod.Funcs) is skipped
-// by collectIfaceMethodRefs_x64, so nothing dangles the other way.
-func collectImplMethodRefs_x64(mod @ir.Module, seen @[]@[]char,
-		sigs @[]@types.Type) (@[]@[]char, @[]@types.Type) {
-	for i := 0; i < len(mod.Impls); i++ {
-		var info @irdata.ImplInfo = mod.Impls[i]
-		if info == nil { continue }
-		seen, sigs = collectIfaceMethodRefs_x64(mod, info, info.IfacePkg, info.IfaceName, seen, sigs)
-	}
-	return seen, sigs
-}
-
-// collectIfaceMethodRefs_x64 adds the method references for one (impl, iface)
-// level and recurses into the iface's parents — the same own-then-parents walk
-// collectImplVtableSlots_x64 uses, so the seen set exactly covers the shim
-// vtable's method slots.  Skips a method whose func-value type can't be
-// resolved or that is already seen (dedup against OP_FUNC_HANDLE refs / other
-// impls sharing it).  Mirrors the LLVM addIfaceMethodsToSeen.
-func collectIfaceMethodRefs_x64(mod @ir.Module, info @irdata.ImplInfo, ifacePkg *[]readonly char,
-		ifaceName *[]readonly char, seen @[]@[]char, sigs @[]@types.Type) (@[]@[]char, @[]@types.Type) {
-	var parentPkgs @[]@[]char = iriface.IfaceParentPkgs(mod, ifacePkg, ifaceName)
-	var parentNames @[]@[]char = iriface.IfaceParentNames(mod, ifacePkg, ifaceName)
-	for i := 0; i < len(parentPkgs); i++ {
-		seen, sigs = collectIfaceMethodRefs_x64(mod, info, parentPkgs[i], parentNames[i], seen, sigs)
-	}
-	var ownMethods @[]@[]char = iriface.IfaceOwnMethodNames(mod, ifacePkg, ifaceName)
-	for i := 0; i < len(ownMethods); i++ {
-		var slotName @[]char = iriface.ImplSlotFuncName(mod, info, ownMethods[i])
-		var sigTyp @types.Type = lookupFuncValueType_x64(mod, slotName)
-		if sigTyp == nil { continue }
-		var dup bool = false
-		for s := 0; s < len(seen); s++ {
-			if charEqFV(seen[s], slotName) { dup = true; break }
-		}
-		if dup { continue }
-		seen = appendCharSlice(seen, slotName)
-		sigs = appendTypePtr(sigs, sigTyp)
-	}
-	return seen, sigs
-}
-
-// lookupFuncValueType_x64 finds a function in the module by qualified
-// name and synthesizes a TYP_FUNC_VALUE from its signature.  Mirrors
-// arm64's lookupFuncValueTypeAA64: extern entries ARE matched, so an
-// OP_FUNC_HANDLE referencing a cross-package managed-type dtor — notably
-// one declared in an INTERFACE-ONLY package (reflect.FunctionInfo), whose
-// dtor no .bn module emits — gets its WEAK (shim, vt, handle) triple here.
-// The weak symbols (N_WEAK_DEF) dedup with any defining-TU copy at link
-// time, matching the LLVM consumer-side EmitFuncHandle path; the shim
-// tail-jumps to the (extern) target.
-func lookupFuncValueType_x64(mod @ir.Module, qname *[]readonly char) @types.Type {
-	for i := 0; i < len(mod.Funcs); i++ {
-		var f @ir.Func = mod.Funcs[i]
-		if !charEqFV(f.Name, qname) { continue }
-		var params @[]@types.Param
-		for j := 0; j < len(f.Params); j++ {
-			var p @types.Param = make(types.Param)
-			p.Name = f.Params[j].Name
-			p.Type = f.Params[j].Typ
-			params = appendTypeParam(params, p)
-		}
-		return types.MakeFuncValueType(params, f.Results)
-	}
-	return nil
-}
 
 // shimSymFor_x64 returns the object-format-prefixed label for a
 // function's per-function shim global: "<pfx><mangled-fn>__shim".
@@ -233,15 +37,6 @@ func handleSymFor_x64(pkgName *[]readonly char, fnName *[]readonly char) @[]char
 	return symPrefixed(appendStrSlice(prefix, mangled))
 }
 
-// charEqFV is a local byte-compare for char slices.
-func charEqFV(a *[]readonly char, b *[]readonly char) bool {
-	if len(a) != len(b) { return false }
-	for i := 0; i < len(a); i++ {
-		if a[i] != b[i] { return false }
-	}
-	return true
-}
-
 // appendStrFV appends src bytes to a @[]char prefix returning a
 // fresh slice.  Local copy to keep this file self-contained.
 func appendStrFV(dst *[]readonly char, src *[]readonly char) @[]char {
@@ -261,28 +56,10 @@ func appendStrSlice(a *[]readonly char, b *[]readonly char) @[]char {
 	return ns
 }
 
-// appendCharSlice appends a @[]char to a @[]@[]char.
-func appendCharSlice(dst @[]@[]char, v @[]char) @[]@[]char {
-	var n int = len(dst)
-	var ns @[]@[]char = make_slice(@[]char, n + 1)
-	for i := 0; i < n; i++ { ns[i] = dst[i] }
-	ns[n] = v
-	return ns
-}
-
 // appendTypePtr appends a @types.Type to a @[]@types.Type.
 func appendTypePtr(dst @[]@types.Type, v @types.Type) @[]@types.Type {
 	var n int = len(dst)
 	var ns @[]@types.Type = make_slice(@types.Type, n + 1)
-	for i := 0; i < n; i++ { ns[i] = dst[i] }
-	ns[n] = v
-	return ns
-}
-
-// appendTypeParam appends a @types.Param to a @[]@types.Param.
-func appendTypeParam(dst @[]@types.Param, v @types.Param) @[]@types.Param {
-	var n int = len(dst)
-	var ns @[]@types.Param = make_slice(@types.Param, n + 1)
 	for i := 0; i < n; i++ { ns[i] = dst[i] }
 	ns[n] = v
 	return ns

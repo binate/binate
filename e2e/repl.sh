@@ -3921,54 +3921,88 @@ variable p resolved
 > "
 
 # --- Across kinds, a generic function is not redefined by a type or an interface,
-# nor is a name a generic interface is stashed under. ---
+# nor is a generic alias. ---
 run_repl "across-kinds-generics-rejected" \
 "func G[X any](x X) X { return x }
 type G struct { a int }
 interface G { M() }
-interface Iter[T any] { Next() T }
-type Iter struct { a int }
+type L[T any] = @[]T
+type L struct { a int }
+interface L { M() }
 " \
 "$BANNER
 > > <repl>:1:1: cannot redefine function G as a type
 > <repl>:1:1: cannot redefine function G as an interface
-> > <repl>:1:1: cannot redefine interface Iter as a type
+> > <repl>:1:1: cannot redefine type L
+> <repl>:1:1: cannot redefine type L as an interface
+> "
+
+# --- A generic type or interface across kinds: a variable over a generic type
+# leaves its values and the code declared before with it; a generic type over the
+# variable takes the name again; a type over a generic interface, an interface over
+# a type, and an import over a generic type shadow as across other kinds. ---
+run_repl "generics-across-kinds-shadow" \
+"import \"pkg/builtins/testing\"
+type B[T any] struct { v T }
+var o B[int]
+o.v = 4
+func get[T any](b B[T]) T { return b.v }
+var B int = 7
+testing.Println(get[int](o) + B)
+type B[T any] struct { w T }
+var n B[int]
+n.w = 5
+testing.Println(n.w + get[int](o))
+interface G[T any] { Get() T }
+type G struct { a int }
+var g G
+g.a = 3
+testing.Println(g.a)
+type V int
+interface V[T any] { Get() T }
+import B \"pkg/std/strings\"
+var sb = B.NewBuilder()
+testing.Println(sb.Len() + get[int](o))
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > > > warning: type B shadowed (redeclared as a variable); existing values and code keep the old type
+> 11
+> warning: variable B shadowed (redeclared as a type); existing references retain the old variable
+> > > 9
+> > warning: interface G shadowed (redeclared as a type); existing impls and values keep the old interface
+> > > 3
+> > warning: type V shadowed (redeclared as an interface); existing values and code keep the old type
+> package pkg/std/strings loaded
+warning: type B shadowed (redeclared as an import); existing values and code keep the old type
+> > 4
 > "
 
 # --- An import at the prompt is rejected where a variable declaration would be:
-# over a name a generic type or interface is stashed under, an alias or a
-# forward-declared type.  A rejected import binds none of its specs (`ok` stays
-# unbound), and the names keep their meaning. ---
+# over an alias or a forward-declared type.  A rejected import binds none of its
+# specs (`ok` stays unbound), and the names keep their meaning. ---
 run_repl "import-rejected-where-a-variable-is" \
 "import \"pkg/builtins/testing\"
-interface Iter[T any] { Next() T }
-type Bx[T any] struct { a T }
 type A = int
 type F
-import Iter \"pkg/std/strings\"
-import ( ok \"pkg/std/strings\"; Bx \"pkg/std/strings\" )
 import A \"pkg/std/strings\"
-import F \"pkg/std/strings\"
+import ( ok \"pkg/std/strings\"; F \"pkg/std/strings\" )
 var o = ok.NewBuilder()
-var b Bx[int]
-var p *Iter[int]
 type F struct { n int }
 var a A = 3
 var f F
 f.n = 4
-testing.Println(a + b.a + f.n)
+testing.Println(a + f.n)
 import strs \"pkg/std/strings\"
 var sb = strs.NewBuilder()
 testing.Println(sb.Len())
 " \
 "$BANNER
 > package pkg/builtins/testing loaded
-> > > > > <repl>:1:8: cannot redefine interface Iter as an import
-> <repl>:1:32: cannot redefine type Bx as an import
-> <repl>:1:8: cannot redefine type A as an import
-> <repl>:1:8: cannot redefine type F as an import
+> > > <repl>:1:8: cannot redefine type A as an import
+> <repl>:1:32: cannot redefine type F as an import
 > variable o parked (pending: ok)
-> > > > > > > 7
+> > > > > 7
 > package pkg/std/strings loaded
 > > 0
 > "

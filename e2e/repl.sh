@@ -5549,6 +5549,46 @@ testing.Println(gk(42), gm())
 > > 42 1000
 > "
 
+# --- Type arguments after a name that is not generic -- a type, a variable, a generic
+# function, an interface, a package's member -- are an error, not a declaration waiting
+# on the name; a member the package lacks is undefined.  A declaration naming the type
+# with type arguments, typed after a parked generic redefinition of it, waits for that. ---
+run_repl "type-arguments-after-a-name-not-generic" \
+"import \"pkg/builtins/testing\"
+import \"pkg/std/strings\"
+type Bq struct { v int }
+var bq Bq[int]
+var vq int = 1
+var wq vq[int]
+func gq[T any](x T) T { return x }
+var yq gq[int]
+interface Jq { M() int }
+var pq *Jq[int]
+var sq strings.Builder[int]
+var nq strings.Nope[int]
+type Bq[T any] struct { v T; a [Nq]int }
+var bq Bq[int]
+const Nq int = 2
+bq.v = 3
+testing.Println(bq.v, len(bq.a))
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> package pkg/std/strings loaded
+> > <repl>:1:8: Bq is not a generic type
+> > <repl>:1:8: vq is not a generic type
+> > <repl>:1:8: gq is not a generic type
+> > <repl>:1:9: Jq is not a generic type
+> <repl>:1:8: strings.Builder is not a generic type
+> <repl>:1:8: undefined: Nope
+> type Bq parked (pending: Nq)
+> variable bq parked (pending: Bq)
+> type Bq resolved
+warning: type Bq shadowed (incompatible definition); existing values and code keep the old type
+variable bq resolved
+> > 3 2
+> "
+
 # --- Setup-error case: a type error in the loaded module surfaces
 # as a NewReplSession error VALUE that the CLI shell prints
 # and exits on, BEFORE the banner/prompt.  Pins errors-as-values

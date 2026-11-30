@@ -3327,6 +3327,44 @@ testing.Println(reflect.TypeOf(&n).Name)
 > main.T
 > "
 
+# --- A generic type redefined at the prompt with another definition shadows it,
+# as a type does: the values and code made before keep the old generic and its
+# methods -- a generic function declared before still makes the old one's
+# instances, those first made after the shadow too -- and what follows names the
+# new one, which has methods of its own.
+# An identical redefinition, its type parameter renamed, is the generic itself.
+# Both instances' runtime names read as written. ---
+run_repl "generic-type-redefinition-shadows" \
+"import \"pkg/builtins/testing\"
+type B[T any] struct { a T }
+func (b @B[T]) Get() T { return b.a }
+var o @B[int] = make(B[int])
+o.a = 1
+func mk[T any](x T) @B[T] { var b @B[T] = make(B[T]); b.a = x; return b }
+type B[U any] struct { a U }
+type B[T any] struct { b T; c T }
+func (b @B[T]) Get() T { return b.c }
+var n @B[int] = make(B[int])
+n.b = 2
+n.c = 3
+testing.Println(o.Get())
+testing.Println(n.Get())
+testing.Println(mk[int16](7).Get())
+import \"pkg/builtins/reflect\"
+testing.Println(reflect.TypeOf(o).Name)
+testing.Println(reflect.TypeOf(n).Name)
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > > > > > warning: type B shadowed (incompatible definition); existing values and code keep the old type
+> > > > > 1
+> 3
+> 7
+> package pkg/builtins/reflect loaded
+> main.B__bn_inst__1_N0_3_int
+> main.B__bn_inst__1_N0_3_int
+> "
+
 # --- A struct with a managed field shadowed: each definition's values keep
 # their own layout and helpers, and a value of the old type is no value of the
 # new one -- the diagnostic names the old type as shadowed. ---

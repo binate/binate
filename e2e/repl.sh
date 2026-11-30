@@ -3492,24 +3492,73 @@ var b3 Bx[T] = b1
 > <repl>:1:16: cannot assign Bx[T (shadowed)] to Bx[T]
 > "
 
-# --- A type group typed at the prompt is its members typed one per line: a member
-# reads the bindings before the later members, so U, read with the old T, is U as it
-# was, and only T is shadowed. ---
-run_repl "type-redefinition-group-in-order" \
+# --- A type group typed at the prompt is read as a file reads one: a member naming a
+# later member waits for it, so U, read with the new T, is shadowed too. ---
+run_repl "type-redefinition-group-together" \
 "import \"pkg/builtins/testing\"
 type T struct { a int }
 type U struct { t T }
 type ( U struct { t T }; T struct { a int; b int } )
 var u U
 u.t.a = 1
-testing.Println(u.t.a)
 u.t.b = 2
+testing.Println(u.t.a + u.t.b)
 " \
 "$BANNER
 > package pkg/builtins/testing loaded
-> > > warning: type T shadowed (incompatible definition); existing values and code keep the old type
-> > > 1
-> <repl>:1:5: undefined: b
+> > > type U parked (pending: T)
+warning: type T shadowed (incompatible definition); existing values and code keep the old type
+type U resolved
+warning: type U shadowed (incompatible definition); existing values and code keep the old type
+> > > > 3
+> "
+
+# --- A group redefining types that name each other redefines them together: the new
+# P's q holds a new Q, and the group retyped as it is keeps both.  Generic types too. ---
+run_repl "type-redefinition-group-mutual" \
+"import \"pkg/builtins/testing\"
+type ( P struct { q @Q }; Q struct { p @P } )
+type ( P struct { q @Q; x int }; Q struct { p @P; y int } )
+var np @P = make(P)
+np.q = make(Q)
+np.q.y = 7
+testing.Println(np.q.y)
+type ( P struct { q @Q; x int }; Q struct { p @P; y int } )
+type ( B[T any] struct { c @C[T] }; C[T any] struct { b @B[T] } )
+type ( B[T any] struct { c @C[T]; x T }; C[T any] struct { b @B[T]; y T } )
+var nb @B[int] = make(B[int])
+nb.c = make(C[int])
+nb.c.y = 5
+testing.Println(nb.c.y)
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> type P parked (pending: Q)
+type Q parked (pending: P)
+type P resolved
+type Q resolved
+> type P parked (pending: Q)
+type Q parked (pending: P)
+type P resolved
+type Q resolved
+warning: type P shadowed (incompatible definition); existing values and code keep the old type
+warning: type Q shadowed (incompatible definition); existing values and code keep the old type
+> > > > 7
+> type P parked (pending: Q)
+type Q parked (pending: P)
+type P resolved
+type Q resolved
+> type B parked (pending: C)
+type C parked (pending: B)
+type B resolved
+type C resolved
+> type B parked (pending: C)
+type C parked (pending: B)
+type B resolved
+type C resolved
+warning: type B shadowed (incompatible definition); existing values and code keep the old type
+warning: type C shadowed (incompatible definition); existing values and code keep the old type
+> > > > 5
 > "
 
 # --- A definition retyped as it was -- an instance of another package's generic, a

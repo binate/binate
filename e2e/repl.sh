@@ -3845,6 +3845,29 @@ testing.Println(sb.Len())
 > > 0
 > "
 
+# --- An import at the prompt replaces a declaration parked under its name, as a
+# declaration does: the parked type Gp is dropped, so declaring what it waits on
+# resolves only o, and Gp stays the package. ---
+run_repl "import-drops-parked-declaration-of-its-name" \
+"import \"pkg/builtins/testing\"
+var o Und
+type Gp struct { a int; b Und }
+import Gp \"pkg/std/strings\"
+type Und int
+var sb = Gp.NewBuilder()
+testing.Println(sb.Len())
+testing.Println(o)
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> variable o parked (pending: Und)
+> type Gp parked (pending: Und)
+> package pkg/std/strings loaded
+> variable o resolved
+> > 0
+> 0
+> "
+
 # --- Case 54: an impl whose type lacks a method parks on it (`C.Size`); a
 # conversion needing the impl parks on the impl (`C:Sizer`); declaring the
 # method resolves both. ---

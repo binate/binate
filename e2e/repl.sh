@@ -3920,21 +3920,48 @@ variable p resolved
 > 7
 > "
 
-# --- Across kinds, a generic function is not redefined by a type or an interface,
-# nor is a generic alias. ---
-run_repl "across-kinds-generics-rejected" \
-"func G[X any](x X) X { return x }
-type G struct { a int }
-interface G { M() }
+# --- Across kinds, an alias is not declared over a generic function, nor anything
+# over a generic alias. ---
+run_repl "across-kinds-generic-aliases-rejected" \
+"func F[X any](x X) X { return x }
+type F = int
 type L[T any] = @[]T
 type L struct { a int }
 interface L { M() }
 " \
 "$BANNER
-> > <repl>:1:1: cannot redefine function G as a type
-> <repl>:1:1: cannot redefine function G as an interface
+> > <repl>:1:1: cannot redefine function F as a type
 > > <repl>:1:1: cannot redefine type L
 > <repl>:1:1: cannot redefine type L as an interface
+> "
+
+# --- A generic function across kinds: a type over one leaves the code declared
+# before calling it; a generic function over a type or a generic interface shadows
+# it, the values made before keeping the type. ---
+run_repl "generic-functions-across-kinds-shadow" \
+"import \"pkg/builtins/testing\"
+func G[X any](x X) X { return x }
+func useG() int { return G[int](3) }
+type G struct { a int }
+var g G
+g.a = 4
+testing.Println(g.a + useG())
+type H struct { b int }
+var h H
+h.b = 5
+func H[X any](x X) X { return x }
+testing.Println(H[int](h.b) + 1)
+interface J[T any] { Get() T }
+func J[X any](x X) X { return x }
+testing.Println(J[int](2))
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > > > > 7
+> > > > warning: type H shadowed (redeclared as a function); existing values and code keep the old type
+> 6
+> > warning: interface J shadowed (redeclared as a function); existing impls and values keep the old interface
+> 2
 > "
 
 # --- A generic type or interface across kinds: a variable over a generic type

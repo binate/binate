@@ -3365,6 +3365,47 @@ testing.Println(reflect.TypeOf(n).Name)
 > main.B__bn_inst__1_N0_3_int
 > "
 
+# --- A generic interface declared again at the prompt: one with the same methods,
+# its type parameter renamed, is the interface itself; one with other methods
+# shadows it.  The old interface's values, and a generic function declared before,
+# keep it; a value of the old instance is no value of the new one; a bare name is
+# rejected.  A declaration parked on a generic interface's name resolves once it is
+# declared. ---
+run_repl "generic-iface-redefinition-shadows" \
+"import \"pkg/builtins/testing\"
+func f(x *J[int]) int { return x.Get() }
+interface J[T any] { Get() T }
+interface I[T any] { Get() T }
+type S struct { v int }
+func (s *S) Get() int { return s.v }
+impl *S : I[int], J[int]
+var s S = S{v: 4}
+testing.Println(f(&s))
+var o *I[int] = &s
+func get[T any](x *I[T]) T { return x.Get() }
+interface I[U any] { Get() U }
+interface I[T any] { Get() T; Put(v T) }
+func (s *S) Put(v int) { s.v = v }
+impl *S : I[int]
+var n *I[int] = &s
+n.Put(9)
+testing.Println(get[int](o))
+testing.Println(n.Get())
+o = n
+var x *I
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> function f parked (pending: J)
+> function f resolved
+> > > > > > 4
+> > > > warning: interface I shadowed (incompatible definition); existing impls and values keep the old interface
+> > > > > 9
+> 9
+> <repl>:1:5: cannot assign *I[int] to *I[int] (shadowed)
+> <repl>:1:8: generic interface used without type arguments
+> "
+
 # --- A struct with a managed field shadowed: each definition's values keep
 # their own layout and helpers, and a value of the old type is no value of the
 # new one -- the diagnostic names the old type as shadowed. ---

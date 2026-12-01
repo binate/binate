@@ -5589,6 +5589,25 @@ variable bq resolved
 > > 3 2
 > "
 
+# --- Type arguments after a parameter or a type parameter named like a session generic
+# are an error: the head names the parameter, as in a file, and the declaration does not
+# wait on the name.  The generic stays, for code outside the parameter's scope. ---
+run_repl "type-arguments-after-a-parameter" \
+"import \"pkg/builtins/testing\"
+type Bl[T any] struct { a T }
+func fl(Bl int) int { var y Bl[int]; y.a = 2; return y.a + Bl }
+func gl[Bl any](x Bl) int { var y Bl[int]; _ = y; return 1 }
+var yl Bl[int]
+yl.a = 4
+testing.Println(yl.a)
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > <repl>:1:29: Bl is not a generic type
+> <repl>:1:35: Bl is not a generic type
+> > > 4
+> "
+
 # --- Setup-error case: a type error in the loaded module surfaces
 # as a NewReplSession error VALUE that the CLI shell prints
 # and exits on, BEFORE the banner/prompt.  Pins errors-as-values

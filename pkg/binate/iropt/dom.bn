@@ -1,10 +1,11 @@
 package "pkg/binate/iropt"
 
 import "pkg/binate/ir"
-import "pkg/binate/irbuild"
 import "pkg/std/containers/vec"
 
 import "pkg/binate/iropcode"
+import "pkg/std/cmp"
+import "pkg/std/containers/table"
 import "pkg/stdx/slices"
 
 // Dominance / dataflow infrastructure over a finalized @Func's CFG.
@@ -25,9 +26,7 @@ import "pkg/stdx/slices"
 // postorder numbering (entry highest), then fixed-point refinement of
 // each block's idom by intersecting its predecessors' idom chains via
 // the postorder-number "finger" walk.  The dominance frontier is
-// Cooper's DF algorithm over that tree.  Everything is block-index-based
-// and hand-rolled (no generic set/map container) so it stays within the
-// BUILDER-compilable surface.
+// Cooper's DF algorithm over that tree.  Everything is block-index-based.
 
 // DomInfo holds per-function dominance data, indexed by block index
 // (position in f.Blocks).  A block unreachable from the entry has
@@ -41,9 +40,8 @@ type DomInfo struct {
 	// (0, 1, or 2 entries; deduplicated, so a branch whose two arms
 	// target the same block yields a single successor).
 	Succs @[]@[]int
-	// Idom[b] is b's immediate-dominator block index, or -1 for the
-	// entry (block 0, which is its own idom sentinel) and for any
-	// block unreachable from the entry.
+	// Idom[b] is b's immediate-dominator block index; the entry (block 0)
+	// is its own (0), and a block unreachable from the entry has -1.
 	Idom @[]int
 	// Postorder lists the reachable block indices in DFS postorder,
 	// entry last (highest position).
@@ -54,6 +52,11 @@ type DomInfo struct {
 	// DF[b] is b's dominance frontier: the blocks where b's dominance
 	// stops just short — the phi-placement sites for a def in b.
 	DF @[]@[]int
+	// DomIn[b] and DomOut[b] are when a depth-first walk of the dominator tree
+	// enters and leaves b (-1 for a block not in it), so a dominates b exactly when
+	// b's interval lies within a's; empty until Dominates first asks (numberDomTree).
+	DomIn  @[]int
+	DomOut @[]int
 }
 
 // ComputeDom builds the dominance data for a finalized func's CFG.  On
@@ -79,6 +82,11 @@ func buildSuccsPreds(d @DomInfo, f @ir.Func) {
 	var n int = d.NumBlocks
 	d.Succs = make_slice(@[]int, n)
 	d.Preds = make_slice(@[]int, n)
+	// Each block's index by its address (the first, should a block appear twice), so a
+	// branch's target is found in one lookup rather than a scan of the blocks.
+	var at @table.Table[int, int, ir.AddrHasher, cmp.Default[int]] = table.NewTable[int, int,
+			ir.AddrHasher, cmp.Default[int]](ir.AddrHasher{}, cmp.Default[int]{})
+	for i := 0; i < n; i++ { _, _ = at.GetOrPut(bit_cast(int, f.Blocks[i]), i) }
 	for i := 0; i < n; i++ {
 		var b @ir.Block = f.Blocks[i]
 		var ni int = len(b.Instrs)
@@ -87,13 +95,13 @@ func buildSuccsPreds(d @DomInfo, f @ir.Func) {
 		}
 		var term @ir.Instr = b.Instrs[ni - 1]
 		if term.Op == iropcode.OP_JUMP {
-			var t int = irbuild.BlockIndexIn(f, term.Block1)
+			var t int = blockIndexOf(at, term.Block1)
 			if t >= 0 {
 				d.Succs[i] = slices.Append[int](d.Succs[i], t)
 			}
 		} else if term.Op == iropcode.OP_BRANCH {
-			var t1 int = irbuild.BlockIndexIn(f, term.Block1)
-			var t2 int = irbuild.BlockIndexIn(f, term.Block2)
+			var t1 int = blockIndexOf(at, term.Block1)
+			var t2 int = blockIndexOf(at, term.Block2)
 			if t1 >= 0 {
 				d.Succs[i] = slices.Append[int](d.Succs[i], t1)
 			}
@@ -109,6 +117,16 @@ func buildSuccsPreds(d @DomInfo, f @ir.Func) {
 			d.Preds[s] = slices.Append[int](d.Preds[s], i)
 		}
 	}
+}
+
+// blockIndexOf returns target's index among a function's blocks from at, their
+// indices by address, or -1 when target is nil or not one of them.
+func blockIndexOf(at @table.Table[int, int, ir.AddrHasher, cmp.Default[int]],
+		target *ir.Block) int {
+	if target == nil { return -1 }
+	i, found := at.Get(bit_cast(int, target))
+	if !found { return -1 }
+	return i
 }
 
 // dfsPostorder fills d.Postorder (reachable blocks in DFS postorder,
@@ -248,20 +266,63 @@ func (d @DomInfo) Dominates(a int, b int) bool {
 	if a == b {
 		return true
 	}
-	if b < 0 || b >= d.NumBlocks || d.PostNum[b] < 0 {
+	if b < 0 || b >= d.NumBlocks || d.PostNum[b] < 0 || a < 0 || a >= d.NumBlocks {
 		return false
 	}
-	var x int = b
-	for x != 0 {
-		x = d.Idom[x]
-		if x < 0 {
-			return false
-		}
-		if x == a {
-			return true
+	if len(d.DomIn) == 0 { numberDomTree(d) }
+	if d.DomIn[a] < 0 || d.DomIn[b] < 0 { return false }
+	return d.DomIn[a] <= d.DomIn[b] && d.DomOut[b] <= d.DomOut[a]
+}
+
+// numberDomTree fills d.DomIn and d.DomOut by a depth-first walk of the dominator
+// tree from the entry, its children found from d.Idom, without recursion.
+func numberDomTree(d @DomInfo) {
+	var n int = d.NumBlocks
+	d.DomIn = make_slice(int, n)
+	d.DomOut = make_slice(int, n)
+	// The tree's children, block b's in child[start[b]:start[b+1]].
+	var start @[]int = make_slice(int, n + 1)
+	for b := 1; b < n; b++ {
+		d.DomIn[b] = -1
+		d.DomOut[b] = -1
+		if d.Idom[b] >= 0 { start[d.Idom[b] + 1] = start[d.Idom[b] + 1] + 1 }
+	}
+	for b := 0; b < n; b++ { start[b + 1] = start[b + 1] + start[b] }
+	var child @[]int = make_slice(int, start[n])
+	var fill @[]int = make_slice(int, n)
+	for b := 1; b < n; b++ {
+		var p int = d.Idom[b]
+		if p >= 0 {
+			child[start[p] + fill[p]] = b
+			fill[p] = fill[p] + 1
 		}
 	}
-	return false
+	// Parallel stacks: a block on the walk's path and the next of its children.
+	var stackNode @vec.Vec[int] = vec.New[int]()
+	var stackNext @vec.Vec[int] = vec.New[int]()
+	var clock int = 0
+	d.DomIn[0] = clock
+	clock = clock + 1
+	stackNode.Push(0)
+	stackNext.Push(start[0])
+	for stackNode.Len() > 0 {
+		var top int = stackNode.Len() - 1
+		var node int = stackNode.Get(top)
+		var next int = stackNext.Get(top)
+		if next < start[node + 1] {
+			stackNext.Set(top, next + 1)
+			var c int = child[next]
+			d.DomIn[c] = clock
+			clock = clock + 1
+			stackNode.Push(c)
+			stackNext.Push(start[c])
+		} else {
+			d.DomOut[node] = clock
+			clock = clock + 1
+			_, _ = stackNode.Pop()
+			_, _ = stackNext.Pop()
+		}
+	}
 }
 
 // IteratedDF returns the iterated dominance frontier (DF+) of a set of

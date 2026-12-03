@@ -290,10 +290,13 @@ INTINT_WHOLE="pkg/binate/types pkg/binate/ir"
 # drive the checker to one of its limits (a 4096-instance build, a 128-deep chain)
 # take minutes to hours each under the double VM, ~200x the single VM, so this lane
 # skips them (pkg-binate-check.skip.builder-comp-int-int: each one taking 0.5 s or
-# more on the single VM); check's other ~1830 tests need ~90 min on CI's runners (in
-# six parts they took 14-27 min each, a ~7-min load of check included, so it runs in
-# seven), irgen (~800) and link (~370) ~25-35 min.  Unsharded, these run whole in the
-# light batch.
+# more on the single VM).  It also skips, in every package it runs, each test that
+# took 15 s or more there on CI's runners (timed from the job logs; the
+# <pkg>.skip.builder-comp-int-int files) -- they run on every other lane.  A slow
+# test whose name is part of a faster test's name stays, since a skip matches a
+# substring.  Then check's other ~2100 tests need ~95 min on CI's runners, a ~10-min
+# load of check in each part besides, irgen's ~890 ~20 min and link's ~360 ~2 min.
+# Unsharded, these run whole in the light batch.
 INTINT_PARTS="pkg/binate/check:7 pkg/binate/irgen:2 pkg/binate/link:2"
 # The light packages go to the shards by their cost, so that none carries more than its
 # share: INTINT_PART_COST is a part's cost and INTINT_LIGHT_COST a light package's, in

@@ -169,6 +169,11 @@ def first_diff(a, b):
     return 'at %d: %s / %s' % (k, a[k:k + 4], b[k:k + 4])
 
 
+def ext(path):
+    """Return the extension a copy of path keeps, `.bni` or `.bn`."""
+    return '.bni' if path.endswith('.bni') else '.bn'
+
+
 def run(b, path):
     try:
         r = subprocess.run([b, path], capture_output=True, timeout=300)
@@ -209,7 +214,8 @@ def one(job):
     outs = {'old': o1, 'new': n1}
     changed, failed = {}, {}
     for name, b in (('old', OLD), ('new', NEW)):
-        p = os.path.join(tmp, '%d.%s.bn' % (i, name))
+        # The input's extension: bnfmt reads a `.bni` as an interface file.
+        p = os.path.join(tmp, '%d.%s%s' % (i, name, ext(path)))
         with open(p, 'wb') as f:
             f.write(outs[name])
         second = run(b, p)

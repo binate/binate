@@ -10,7 +10,8 @@ or is rejected (bnfmt cannot parse its own output), it writes <dir>/<n>.src (the
 file's path), <n>.1.bn and <n>.2.bn (the two formats; no <n>.2.bn when rejected)
 and prints `nonidem <n> <path>` or `refails <n> <path>`, replacing what an
 earlier collect left in <dir>.  shrink minimizes each collected file into
-<dir>/min/<n>.min.bn.  one minimizes a single file: it deletes lines, then
+<dir>/min/<n>.min.bn.  A `.bni` file's copies are `.bni` files, which bnfmt
+reads as interface files.  one minimizes a single file: it deletes lines, then
 tokens (delta debugging), while formatting the result twice still gives two
 different outputs -- or, for a file whose output bnfmt rejects, still does.
 """
@@ -21,6 +22,11 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+
+
+def ext(path):
+    """Return the extension a copy of path keeps, `.bni` or `.bn`."""
+    return '.bni' if path.endswith('.bni') else '.bn'
 
 
 def fmt(b, path):
@@ -34,7 +40,7 @@ def fmt(b, path):
 def collect(b, out, files):
     os.makedirs(out, exist_ok=True)
     for f in os.listdir(out):
-        if re.fullmatch(r'[0-9]+\.(src|1\.bn|2\.bn)', f):
+        if re.fullmatch(r'[0-9]+\.(src|[12]\.bni?)', f):
             os.remove(os.path.join(out, f))
     shutil.rmtree(os.path.join(out, 'min'), ignore_errors=True)
 
@@ -43,7 +49,7 @@ def collect(b, out, files):
         o1 = fmt(b, path)
         if o1 is None:
             return None
-        p1 = os.path.join(out, '%d.1.bn' % i)
+        p1 = os.path.join(out, '%d.1%s' % (i, ext(path)))
         with open(p1, 'wb') as f:
             f.write(o1)
         o2 = fmt(b, p1)
@@ -51,7 +57,7 @@ def collect(b, out, files):
             os.remove(p1)
             return None
         if o2 is not None:
-            with open(os.path.join(out, '%d.2.bn' % i), 'wb') as f:
+            with open(os.path.join(out, '%d.2%s' % (i, ext(path))), 'wb') as f:
                 f.write(o2)
         with open(os.path.join(out, '%d.src' % i), 'w') as f:
             f.write(path + '\n')
@@ -90,7 +96,7 @@ TOK = re.compile(r'"(?:[^"\\\n]|\\.)*"|/\*.*?\*/|//[^\n]*|\s+|[A-Za-z_][A-Za-z0-
 
 def one(b, src, out):
     tmp = tempfile.mkdtemp(prefix='bnfmt-min.')
-    p = os.path.join(tmp, 'x.bn')
+    p = os.path.join(tmp, 'x' + ext(src))
 
     def second(text):
         """Return (first format, second format) of text; None for a rejected one."""
@@ -135,7 +141,7 @@ def shrink(b, d):
         with open(os.path.join(d, '%d.src' % i)) as f:
             src = f.read().strip()
         r = subprocess.run([sys.executable, '-I', os.path.abspath(__file__), 'one', b, src,
-                            os.path.join(d, 'min', '%d.min.bn' % i)],
+                            os.path.join(d, 'min', '%d.min%s' % (i, ext(src)))],
                            capture_output=True, text=True)
         return '%d %s' % (i, 'ok' if r.returncode == 0 else r.stderr.strip())
     with ThreadPoolExecutor(os.cpu_count() or 4) as ex:

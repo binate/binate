@@ -3,7 +3,7 @@
 #
 # Build the corpora compare.sh checks bnfmt on, from this tree, into <out dir>:
 #
-#   tree      the tree's .bn files (listed, not copied)
+#   tree      the tree's .bn and .bni files (listed, not copied)
 #   gen       generated statement mixes (gen_mix.py, seeds 1-10, 300 each)
 #   genb      the same, denser in comments and function literals (seeds 11-20)
 #   sweep     adjacent-string runs in sixteen places (gen_sweep.py)
@@ -74,7 +74,8 @@ with open(sys.argv[2], 'w') as f:
 EOF
 for m in id str join split cmt mix; do py perturb.py "$P/sample.txt" "$P/p-$m" 1 "$m"; done
 
-find pkg cmd impls ifaces perf examples runtime conformance e2e -name '*.bn' | sort \
+find pkg cmd impls ifaces perf examples runtime conformance e2e \
+    \( -name '*.bn' -o -name '*.bni' \) | sort \
     | sed "s|^|$BINATE_DIR/|" > "$L/tree.txt"
 for c in gen genb sweep rv fuzz; do find "$OUT/$c" -name '*.bn' | sort > "$L/$c.txt"; done
 for m in id str join split cmt mix; do

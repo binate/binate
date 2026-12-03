@@ -27,13 +27,14 @@ them:
     scripts/bnfmt-check/minimize.py collect <bnfmt> <dir> < <file list>
     scripts/bnfmt-check/minimize.py shrink <bnfmt> <dir>
 
-which leaves each case, minimized, in `<dir>/min/<n>.min.bn`.
+which leaves each case, minimized, in `<dir>/min/<n>.min.bn` (`.bni` for an
+interface file's).
 
 ## Corpora
 
 `corpora.sh` builds them from the tree it is in:
 
-- `tree`: the tree's `.bn` files, read in place.
+- `tree`: the tree's `.bn` and `.bni` files, read in place.
 - `gen`, `genb`: random statement mixes (`gen_mix.py`): nested calls,
   composite and function literals, chains and string runs, with comments,
   line breaks and `// LONG-LINE ALLOWED` markers in their lists; `genb` has

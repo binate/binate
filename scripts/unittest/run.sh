@@ -295,22 +295,29 @@ INTINT_WHOLE="pkg/binate/types pkg/binate/ir"
 # <pkg>.skip.builder-comp-int-int files) -- they run on every other lane.  A slow
 # test whose name is part of a faster test's name stays, since a skip matches a
 # substring.  Then check's other ~2100 tests need ~95 min on CI's runners, a ~10-min
-# load of check in each part besides, irgen's ~890 ~20 min and link's ~360 ~2 min.
-# Unsharded, these run whole in the light batch.
-INTINT_PARTS="pkg/binate/check:7 pkg/binate/irgen:2 pkg/binate/link:2"
-# The light packages go to the shards by their cost, so that none carries more than its
-# share: INTINT_PART_COST is a part's cost and INTINT_LIGHT_COST a light package's, in
-# minutes on the CI runner -- a part's from its time in CI, a light package's estimated
-# from its time on the single VM (its load x ~60 and its tests x ~200, both x ~2.7 for
-# the runner), 1 for a package not listed.
+# load of check in each part besides, and irgen's ~890 ~20 min (link's ~360 take ~2, so
+# it runs whole, as a light package).  Unsharded, these run whole in the light batch.
+INTINT_PARTS="pkg/binate/check:7 pkg/binate/irgen:2"
+# A shard's light packages run in one batch, which first loads all they import: on CI's
+# runners about a minute per 10k lines of that source -- up to ~19 min for one package
+# here (cmd/bni, cmd/bnld and native import ~170-180k lines each), much of it shared
+# between them (cmd/bnld's imports hold cmd/bni's; all of them import ~280k lines).  On
+# a shard that runs a part, that is a second load for a few minutes of tests, so the
+# light packages go only to the shards that run no part, when there are any.  Among
+# those they go by their cost, so that none carries more than its share:
+# INTINT_LIGHT_COST is a light package's time run alone on the lane, its load and its
+# tests, in minutes on CI's runners (from the job logs, or from the size of its imports
+# for a package that shared its load there), 1 for a package not listed;
+# INTINT_PART_COST is a part's, which counts only when every shard runs a part.
 # After the loop, each light package in turn -- the costliest first, ties by name --
-# goes to the shard whose parts and light packages so far cost least (ties: the lowest
-# index); every shard computes the same assignment and keeps its own share.
-INTINT_PART_COST="pkg/binate/check:20 pkg/binate/irgen:15 pkg/binate/link:20"
-INTINT_LIGHT_COST="cmd/bni:11 cmd/bnld:11 pkg/binate/native:11 pkg/binate/ir:8 pkg/binate/iropt:6
-cmd/bnas:5 pkg/binate/types:2
-pkg/binate/native/fold:4 pkg/binate/native/blockplan:4 pkg/binate/native/callconv:3
-pkg/binate/native/strength:3 pkg/binate/irbuild:3 pkg/binate/optflags:3 pkg/binate/irgather:2"
+# goes to the shard (of those with no part, when there are any) whose parts and light
+# packages so far cost least (ties: the lowest index); every shard computes the same
+# assignment and keeps its own share.
+INTINT_PART_COST="pkg/binate/check:25 pkg/binate/irgen:25"
+INTINT_LIGHT_COST="cmd/bni:19 cmd/bnld:18 pkg/binate/native:17 pkg/binate/iropt:13
+pkg/binate/link:12 pkg/binate/native/fold:12 pkg/binate/irgather:11
+pkg/binate/native/blockplan:10 pkg/binate/optflags:10 pkg/binate/native/callconv:10
+pkg/binate/ir:8 pkg/binate/irbuild:8 cmd/bnas:6 pkg/binate/native/strength:2"
 # intint_cost <table> <pkg>: pkg's cost in table, 1 if it is not listed.
 intint_cost() {
     for c_entry in $1; do
@@ -432,6 +439,7 @@ for pkg in $PACKAGES; do
                 fi
                 b_k=$((part_pos % SHARD_COUNT + 1))
                 eval "b_load_$b_k=\$((\${b_load_$b_k:-0} + b_pcost))"
+                eval "b_haspart_$b_k=1"
                 part_pos=$((part_pos + 1))
                 b_pj=$((b_pj + 1))
             done
@@ -632,16 +640,30 @@ $(intint_cost "$INTINT_LIGHT_COST" "$pkg") $pkg|$b_pkg_skips"
 done
 
 # The int-int lane's light packages, by cost (INTINT_LIGHT_COST): each in turn to the
-# shard whose load so far is least, this shard keeping its own.
+# shard whose load so far is least -- of the shards that run no part, when there are
+# any -- this shard keeping its own.
 if [ "$BATCH_MODE" -eq 1 ] && [ "$SHARD_COUNT" -gt 0 ] && [ -n "$INTINT_LIGHT_CANDS" ]; then
+    # b_free is 1 when some shard runs no part; then only such shards take light packages.
+    b_free=0
+    b_k=1
+    while [ "$b_k" -le "$SHARD_COUNT" ]; do
+        eval "b_p=\${b_haspart_$b_k:-0}"
+        if [ "$b_p" -eq 0 ]; then b_free=1; fi
+        b_k=$((b_k + 1))
+    done
     b_sorted=$(printf '%s\n' "$INTINT_LIGHT_CANDS" | grep -v '^$' | LC_ALL=C sort -k1,1nr -k2,2)
     while read -r b_cost b_entry; do
-        b_best=1
-        b_best_load=${b_load_1:-0}
-        b_k=2
+        b_best=0
+        b_best_load=0
+        b_k=1
         while [ "$b_k" -le "$SHARD_COUNT" ]; do
-            eval "b_l=\${b_load_$b_k:-0}"
-            if [ "$b_l" -lt "$b_best_load" ]; then b_best=$b_k; b_best_load=$b_l; fi
+            eval "b_l=\${b_load_$b_k:-0}; b_p=\${b_haspart_$b_k:-0}"
+            if [ "$b_free" -eq 0 ] || [ "$b_p" -eq 0 ]; then
+                if [ "$b_best" -eq 0 ] || [ "$b_l" -lt "$b_best_load" ]; then
+                    b_best=$b_k
+                    b_best_load=$b_l
+                fi
+            fi
             b_k=$((b_k + 1))
         done
         eval "b_load_$b_best=\$((b_best_load + b_cost))"

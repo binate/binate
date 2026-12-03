@@ -1947,6 +1947,63 @@ warning: variable strings shadowed (redeclared as an import); existing reference
 > 1 2
 > "
 
+# --- A warning that a declaration shadows a binding names the parked declarations
+# that use the name: checked when they complete, they take the new binding, as the
+# code checked before does not -- f, which then fails against the new x while e
+# keeps the old one, and k, using the variable strings that an import shadows. ---
+run_repl "shadow-warning-names-parked-users" \
+"import \"pkg/builtins/testing\"
+var x int = 1
+func f() int { return x + g() }
+func e() int { return x }
+var x @[]char = \"s\"
+var strings int = 2
+func k() int { return strings + g() }
+import \"pkg/std/strings\"
+func g() int { return 2 }
+testing.Println(e())
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > function f parked (pending: g)
+> > warning: variable x shadowed (incompatible type); existing references retain the old variable; parked declarations will see the new one: function f
+> > function k parked (pending: g)
+> package pkg/std/strings loaded
+warning: variable strings shadowed (redeclared as an import); existing references retain the old variable; parked declarations will see the new one: function k
+> function f still parked (it does not check)
+function k still parked (it does not check)
+<repl>:1:25: arithmetic op requires numeric operands
+<repl>:1:23: strings is a package, not a value
+> 1
+> "
+
+# --- A parked declaration that the rest of the input drops is not named: the
+# import's next spec binds strconv, dropping the parked function strconv, which
+# so never sees the import's a; k, parked too, does. ---
+run_repl "shadow-warning-leaves-out-superseded-import" \
+"import \"pkg/builtins/testing\"
+var a int = 1
+func strconv() int { return a + g() }
+func k() int { return a + g() }
+import (
+	a \"pkg/std/strings\"
+	\"pkg/std/strconv\"
+)
+func g() int { return 2 }
+testing.Println(strconv.Itoa(3))
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > function strconv parked (pending: g)
+> function k parked (pending: g)
+> ... ... ... package pkg/std/strings loaded
+warning: variable a shadowed (redeclared as an import); existing references retain the old variable; parked declarations will see the new one: function k
+package pkg/std/strconv loaded
+> function k still parked (it does not check)
+<repl>:1:23: a is a package, not a value
+> 3
+> "
+
 # --- Case 21 (forward refs): a func decl whose body
 # references an undefined name parks rather than erroring.
 # When the missing dep arrives, the parked func is auto-
@@ -3292,7 +3349,7 @@ testing.Println(x)
 > variable x parked (pending: y)
 > variable x still parked (it does not check)
 <repl>:1:13: cannot assign bool to int
-> warning: variable y shadowed (incompatible type); existing references retain the old variable
+> warning: variable y shadowed (incompatible type); existing references retain the old variable; parked declarations will see the new one: variable x
 variable x resolved
 > 2
 > "
@@ -3487,7 +3544,7 @@ n = o
 > > > type T parked (pending: U)
 > function g parked (pending: h, T)
 > > type T resolved
-warning: type T shadowed (incompatible definition); existing values and code keep the old type
+warning: type T shadowed (incompatible definition); existing values and code keep the old type; parked declarations will see the new one: function g
 function g resolved
 > > > 6
 > <repl>:1:5: cannot assign T (shadowed) to T
@@ -3548,7 +3605,7 @@ testing.Println(u.t.a + u.t.b)
 "$BANNER
 > package pkg/builtins/testing loaded
 > > > type U parked (pending: T)
-warning: type T shadowed (incompatible definition); existing values and code keep the old type
+warning: type T shadowed (incompatible definition); existing values and code keep the old type; parked declarations will see the new one: type U
 type U resolved
 warning: type U shadowed (incompatible definition); existing values and code keep the old type
 > > > > 3
@@ -3642,7 +3699,7 @@ testing.Println(s.Size())
 > method Crate.Size parked (pending: Crate)
 > impl *Crate : Sizer parked (pending: Crate)
 > type Crate resolved
-warning: type Crate shadowed (incompatible definition); existing values and code keep the old type
+warning: type Crate shadowed (incompatible definition); existing values and code keep the old type; parked declarations will see the new one: method Crate.Size, impl *Crate : Sizer
 method Crate.Size resolved
 impl *Crate : Sizer resolved
 > > > > 300
@@ -3739,7 +3796,7 @@ testing.Println(o.M())
 > impl *T : I parked (pending: I)
 > function g parked (pending: I)
 > interface I resolved
-warning: interface I shadowed (incompatible definition); existing impls and values keep the old interface
+warning: interface I shadowed (incompatible definition); existing impls and values keep the old interface; parked declarations will see the new one: impl *T : I, function g
 method T.N resolved
 impl *T : I resolved
 function g resolved
@@ -3911,11 +3968,11 @@ testing.Println(gv() + mk().Get())
 > > interface u parked (pending: U)
 > variable p parked (pending: u)
 > type vv resolved
-warning: variable vv shadowed (redeclared as a type); existing references retain the old variable
+warning: variable vv shadowed (redeclared as a type); existing references retain the old variable; parked declarations will see the new one: method vv.Get, function mk
 method vv.Get resolved
 function mk resolved
 interface u resolved
-warning: variable u shadowed (redeclared as an interface); existing references retain the old variable
+warning: variable u shadowed (redeclared as an interface); existing references retain the old variable; parked declarations will see the new one: variable p
 variable p resolved
 > 7
 > "
@@ -4907,7 +4964,7 @@ testing.Println(w.n)
 "$BANNER
 > package pkg/builtins/testing loaded
 > > > > > variable y parked (pending: u)
-> > warning: variable v shadowed (incompatible type); existing references retain the old variable
+> > warning: variable v shadowed (incompatible type); existing references retain the old variable; parked declarations will see the new one: variable y
 > variable y resolved
 > 42
 > 41
@@ -5420,7 +5477,7 @@ testing.Println(f(), f2(), h())
 > function f parked (pending: h)
 > function f2 parked (pending: P, h)
 > > function h resolved
-warning: h shadowed (incompatible signature); existing callers retain old definition
+warning: h shadowed (incompatible signature); existing callers retain old definition; parked declarations will see the new one: function f, function f2
 function f resolved
 function f2 resolved
 > 3 3 3
@@ -5469,7 +5526,7 @@ testing.Println(f(), mk().Size())
 > method Mv.Size parked (pending: z)
 > > <repl>:1:1: function f is unresolved (pending: Mv.Size)
 > method Mv.Size resolved
-warning: Mv.Size shadowed (incompatible signature); existing callers retain old definition
+warning: Mv.Size shadowed (incompatible signature); existing callers retain old definition; parked declarations will see the new one: function f
 function f resolved
 > 7 7
 > "
@@ -5584,7 +5641,7 @@ testing.Println(bq.v, len(bq.a))
 > type Bq parked (pending: Nq)
 > variable bq parked (pending: Bq)
 > type Bq resolved
-warning: type Bq shadowed (incompatible definition); existing values and code keep the old type
+warning: type Bq shadowed (incompatible definition); existing values and code keep the old type; parked declarations will see the new one: variable bq
 variable bq resolved
 > > 3 2
 > "

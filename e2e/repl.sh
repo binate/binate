@@ -5646,6 +5646,36 @@ variable bq resolved
 > > 3 2
 > "
 
+# --- A type qualified by a name bound to something other than a package is an error, not a
+# declaration parked on a name already bound, and the name is one it uses: f, parked on g,
+# is named when an import binds Crate, and resolves with it.  One qualified by a name nothing
+# binds waits for it, and resolves once an import binds it. ---
+run_repl "qualifier-not-a-package" \
+"import \"pkg/builtins/testing\"
+type Crate struct { v int }
+var y Crate.Q
+var x Crate.Q[int]
+func f() int { var b Crate.Builder; return b.Len() + g() }
+var z nosuch.Builder
+import nosuch \"pkg/std/strings\"
+import Crate \"pkg/std/strings\"
+func g() int { return 5 }
+testing.Println(f(), z.Len())
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > <repl>:1:7: Crate is not a package
+> <repl>:1:7: Crate is not a package
+> function f parked (pending: g)
+> variable z parked (pending: nosuch)
+> package pkg/std/strings loaded
+variable z resolved
+> package pkg/std/strings loaded
+warning: type Crate shadowed (redeclared as an import); existing values and code keep the old type; parked declarations will see the new one: function f
+> function f resolved
+> 5 0
+> "
+
 # --- Type arguments after a parameter or a type parameter named like a session generic
 # are an error: the head names the parameter, as in a file, and the declaration does not
 # wait on the name.  The generic stays, for code outside the parameter's scope. ---

@@ -2004,6 +2004,97 @@ package pkg/std/strconv loaded
 > 3
 > "
 
+# --- A package name used as a qualifier is a use of the import: a warning that a declaration
+# shadows the import names the parked declarations qualifying a name with it -- f, which then
+# fails against the new strings, while e, checked before, keeps the package. ---
+run_repl "shadow-warning-names-qualifier-users" \
+"import \"pkg/builtins/testing\"
+import \"pkg/std/strings\"
+func f() int { return strings.NewBuilder().Len() + g() }
+func e() int { return strings.NewBuilder().Len() }
+var strings int = 3
+func g() int { return 2 }
+testing.Println(e(), strings)
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> package pkg/std/strings loaded
+> function f parked (pending: g)
+> > warning: import strings shadowed; existing references retain the old package; parked declarations will see the new one: function f
+> function f still parked (it does not check)
+<repl>:1:31: cannot access field on this type
+> 0 3
+> "
+
+# --- A declaration qualifying a name with an import waits for a parked redefinition of the
+# import's name, as one using any other binding does, and is checked against it. ---
+run_repl "qualifier-waits-for-parked-redefinition" \
+"import \"pkg/builtins/testing\"
+import \"pkg/std/strings\"
+var strings int = h()
+func f() int { return strings.NewBuilder().Len() }
+func h() int { return 7 }
+testing.Println(strings)
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> package pkg/std/strings loaded
+> variable strings parked (pending: h)
+> function f parked (pending: strings)
+> variable strings resolved
+warning: import strings shadowed; existing references retain the old package; parked declarations will see the new one: function f
+function f still parked (it does not check)
+<repl>:1:31: cannot access field on this type
+> 7
+> "
+
+# --- A use of a type with no definition yet is one: f, parked while F was only declared, is
+# named when F, defined since, is shadowed, and takes the new F, as e, checked before, does not. ---
+run_repl "shadow-warning-names-forward-type-users" \
+"import \"pkg/builtins/testing\"
+type F
+func f(p *F) int { return g() }
+type F struct { a int }
+func e(p *F) int { return 1 }
+type F struct { b int }
+func g() int { return 3 }
+var v F
+testing.Println(f(&v))
+testing.Println(e(&v))
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > function f parked (pending: g)
+> > > warning: type F shadowed (incompatible definition); existing values and code keep the old type; parked declarations will see the new one: function f
+> function f resolved
+> > 3
+> <repl>:1:19: cannot assign *F to *F (shadowed)
+> "
+
+# --- A declaration qualifying a type with an import, typed after a parked declaration that
+# redefines the import's name as a type, waits for it and is checked against it: f's
+# strings is then not a package, while e, checked before, keeps the package. ---
+run_repl "qualified-type-checked-against-parked-redefinition" \
+"import \"pkg/builtins/testing\"
+import \"pkg/std/strings\"
+func e(b *strings.Builder) int { return 2 }
+type strings struct { x int; g G }
+func f(b *strings.Builder) int { return 1 }
+type G struct { y int }
+testing.Println(e(nil))
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> package pkg/std/strings loaded
+> > type strings parked (pending: G)
+> function f parked (pending: strings)
+> type strings resolved
+warning: import strings shadowed; existing references retain the old package; parked declarations will see the new one: function f
+function f still parked (it does not check)
+<repl>:1:11: strings is not a package
+> 2
+> "
+
 # --- Case 21 (forward refs): a func decl whose body
 # references an undefined name parks rather than erroring.
 # When the missing dep arrives, the parked func is auto-

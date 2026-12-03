@@ -5,23 +5,22 @@ import "pkg/binate/ir"
 import "pkg/binate/iropcode"
 import "pkg/binate/types"
 import "pkg/std/containers/vec"
-import "pkg/stdx/slices"
 
 // The per-alloca SSA-construction core of scalar promotion (mem2reg.bn):
 // phi placement via the iterated dominance frontier and the dominator-tree
 // rename walk that computes reaching definitions.  See mem2reg.bn for the
 // orchestration and the one IR mutation phase.
 
-// m2rResult is one alloca's analysis: the phis to place (per block, nil where
-// none), the load-id -> reaching-value rewrites for loads that forward directly,
-// and the loads that instead need a grounding cast (their reaching value's type
-// differs observably from the load's), or ok=false if the alloca cannot be
-// cleanly promoted (a load / phi-operand with no reaching def).
+// m2rResult is one alloca's analysis: the phis to place (phis, in the blocks
+// phiBlocks, ascending), the load-id -> reaching-value rewrites for loads that
+// forward directly, and the loads that instead need a grounding cast (their
+// reaching value's type differs observably from the load's); ok once it is done.
 type m2rResult struct {
-	ok         bool
-	phiOfBlock @[]@ir.Instr
-	replIDs    @[]int
-	replVals   @[]@ir.Instr
+	ok        bool
+	phiBlocks @[]int
+	phis      @[]@ir.Instr
+	replIDs   @[]int
+	replVals  @[]@ir.Instr
 	// Parallel: a load whose reaching value must be grounded to the load's type
 	// (groundVals[i] is that reaching value).  A load reinterprets memory AS its
 	// type, so forwarding a reaching value of a LOOSER type (e.g. an untyped-int
@@ -66,36 +65,39 @@ func makeZeroConst(f @ir.Func, typ @types.Type) @ir.Instr {
 	return c
 }
 
-// analyzeAlloca creates the phis for alloca a (via IteratedDF over defBlocks)
-// and renames — computing each load's reaching value and each phi's operands —
-// without mutating the IR.  Returns ok=false (and leaves the IR untouched) if
-// any load or phi-operand has no reaching def (a store-less path); the not-yet-
-// inserted phis are simply discarded.  uses is a's reads, from the function's
-// use index.
-func analyzeAlloca(f @ir.Func, d @DomInfo, domChildren @[]@[]int, n int, a @ir.Instr,
-		defBlocks @[]int, uses @[]valueUse) @m2rResult {
+// analyzeAlloca creates the phis for alloca a (via the iterated dominance
+// frontier of defBlocks) and renames — computing each load's reaching value and
+// each phi's operands — without mutating the IR.  uses is a's reads, from the
+// function's use index; sc is the function's scratch, whose entries for a are those
+// with its mark, so a's analysis costs a's own blocks, not the function's.
+func analyzeAlloca(f @ir.Func, d @DomInfo, sc @m2rScratch, a @ir.Instr, defBlocks @[]int,
+		uses @[]valueUse) @m2rResult {
 	var res @m2rResult = make(m2rResult)
 	res.ok = false
+	sc.mark = sc.mark + 1
+	var mark int = sc.mark
 	// Each block's run of a's reads: uses[useLo[b]:useHi[b]], in instruction
-	// order (uses runs in block order).
-	var useLo @[]int = make_slice(int, n)
-	var useHi @[]int = make_slice(int, n)
+	// order (uses runs in block order), for a block whose useMark is a's.
 	for i := 0; i < len(uses); i++ {
 		if uses[i].inPad { continue }
 		var ub int = uses[i].blockIdx
-		if useHi[ub] == 0 { useLo[ub] = i }
-		useHi[ub] = i + 1
+		if sc.useMark[ub] != mark {
+			sc.useMark[ub] = mark
+			sc.useLo[ub] = i
+		}
+		sc.useHi[ub] = i + 1
 	}
 	// Create one phi per iterated-dominance-frontier block (not inserted yet).
 	// Each phi's entries are made at its block's predecessor count and filled in the
 	// order the walk below reaches them (phiFill[b] so far), then cut to the count.
-	var phiOfBlock @[]@ir.Instr = make_slice(@ir.Instr, n)
-	var phiFill @[]int = make_slice(int, n)
-	var phiBlocks @[]int = d.IteratedDF(defBlocks)
+	var phiBlocks @[]int = iteratedDFMarked(d, defBlocks, sc.idfMark, mark)
 	for k := 0; k < len(phiBlocks); k++ {
 		var b int = phiBlocks[k]
-		phiOfBlock[b] = ir.NewInstr(f, iropcode.OP_PHI, a.TypeArg)
-		phiOfBlock[b].Phis = make_slice(ir.PhiEntry, len(d.Preds[b]))
+		var phi @ir.Instr = ir.NewInstr(f, iropcode.OP_PHI, a.TypeArg)
+		phi.Phis = make_slice(ir.PhiEntry, len(d.Preds[b]))
+		sc.phiAt[b] = phi
+		sc.phiMark[b] = mark
+		sc.phiFill[b] = 0
 	}
 
 	var replIDs @vec.Vec[int] = vec.New[int]()
@@ -104,24 +106,34 @@ func analyzeAlloca(f @ir.Func, d @DomInfo, domChildren @[]@[]int, n int, a @ir.I
 	var groundVals @vec.Vec[@ir.Instr] = vec.New[@ir.Instr]()
 	var zeroVal @ir.Instr // lazily materialized undef-value zero (see makeZeroConst)
 
-	// Dominator-tree preorder walk, carrying the current reaching def.  Each
-	// block is pushed once, with its immediate dominator's exit value, so no
-	// save/restore is needed.
-	var stackB @vec.Vec[int] = vec.New[int]()
-	var stackV @vec.Vec[@ir.Instr] = vec.New[@ir.Instr]()
-	stackB.Push(0)
-	var entryNil @ir.Instr
-	stackV.Push(entryNil)
-	for stackB.Len() > 0 {
-		var b int
-		var curVal @ir.Instr
-		b, _ = stackB.Pop()
-		curVal, _ = stackV.Pop()
-
-		if phiOfBlock[b] != nil {
-			curVal = phiOfBlock[b]
+	// The renaming visits a's key blocks (renameKeys: where a is read, stored or
+	// merged) in the dominator tree's preorder, each with the reaching def its nearest
+	// key ancestor leaves -- no other block changes it -- or nil, as at the entry, when
+	// it has none.  open holds b's key ancestors, innermost last, with their exit
+	// values.
+	var keys @[]int = renameKeys(d, sc, mark, uses, phiBlocks)
+	var open @vec.Vec[int] = vec.New[int]()
+	var openVal @vec.Vec[@ir.Instr] = vec.New[@ir.Instr]()
+	for ki := 0; ki < len(keys); ki++ {
+		var b int = keys[ki]
+		for open.Len() > 0 {
+			if d.Dominates(open.Get(open.Len() - 1), b) { break }
+			_, _ = open.Pop()
+			_, _ = openVal.Pop()
 		}
-		for ri := useLo[b]; ri < useHi[b]; ri++ {
+		var curVal @ir.Instr
+		if open.Len() > 0 { curVal = openVal.Get(openVal.Len() - 1) }
+
+		if sc.phiMark[b] == mark {
+			curVal = sc.phiAt[b]
+		}
+		var useLo int = 0
+		var useHi int = 0
+		if sc.useMark[b] == mark {
+			useLo = sc.useLo[b]
+			useHi = sc.useHi[b]
+		}
+		for ri := useLo; ri < useHi; ri++ {
 			var instr @ir.Instr = uses[ri].user
 			if uses[ri].argIdx != 0 { continue }
 			if instr.Op == iropcode.OP_STORE && len(instr.Args) >= 2 {
@@ -147,7 +159,7 @@ func analyzeAlloca(f @ir.Func, d @DomInfo, domChildren @[]@[]int, n int, a @ir.I
 		// Fill each successor phi's operand for the edge b -> s.
 		for si := 0; si < len(d.Succs[b]); si++ {
 			var s int = d.Succs[b][si]
-			if phiOfBlock[s] == nil {
+			if sc.phiMark[s] != mark {
 				continue
 			}
 			if curVal == nil {
@@ -162,22 +174,25 @@ func analyzeAlloca(f @ir.Func, d @DomInfo, domChildren @[]@[]int, n int, a @ir.I
 			var pe ir.PhiEntry
 			pe.Block = f.Blocks[b]
 			pe.Val = curVal
-			phiOfBlock[s].Phis[phiFill[s]] = pe
-			phiFill[s] = phiFill[s] + 1
+			sc.phiAt[s].Phis[sc.phiFill[s]] = pe
+			sc.phiFill[s] = sc.phiFill[s] + 1
 		}
-		// Descend into dominator-tree children with this block's exit value.
-		for ci := 0; ci < len(domChildren[b]); ci++ {
-			stackB.Push(domChildren[b][ci])
-			stackV.Push(curVal)
-		}
+		open.Push(b)
+		openVal.Push(curVal)
 	}
 
-	for k := 0; k < len(phiBlocks); k++ {
-		var b int = phiBlocks[k]
-		phiOfBlock[b].Phis = phiOfBlock[b].Phis[0:phiFill[b]]
+	// The phis, cut to their fill, by block ascending.
+	var sorted @[]int = make_slice(int, len(phiBlocks))
+	for k := 0; k < len(phiBlocks); k++ { sorted[k] = phiBlocks[k] }
+	sortIntsAsc(sorted)
+	res.phiBlocks = sorted
+	res.phis = make_slice(@ir.Instr, len(sorted))
+	for k := 0; k < len(sorted); k++ {
+		var b int = sorted[k]
+		sc.phiAt[b].Phis = sc.phiAt[b].Phis[0:sc.phiFill[b]]
+		res.phis[k] = sc.phiAt[b]
 	}
 	res.ok = true
-	res.phiOfBlock = phiOfBlock
 	res.replIDs = replIDs.Items()
 	res.replVals = replVals.Items()
 	res.groundLoads = groundLoads.Items()
@@ -203,20 +218,4 @@ func needsGrounding(v @ir.Instr, targetTyp @types.Type) bool {
 		return false
 	}
 	return vt.Kind != tt.Kind || vt.Signed != tt.Signed || vt.Width != tt.Width
-}
-
-// buildDomChildren returns the dominator-tree children of each block (blocks
-// whose immediate dominator is that block), for the rename descent.
-func buildDomChildren(d @DomInfo) @[]@[]int {
-	var out @[]@[]int = make_slice(@[]int, d.NumBlocks)
-	for c := 1; c < d.NumBlocks; c++ {
-		if d.PostNum[c] < 0 {
-			continue // unreachable (pruned before this in promoteFuncScalars)
-		}
-		var p int = d.Idom[c]
-		if p >= 0 && p != c {
-			out[p] = slices.Append[int](out[p], c)
-		}
-	}
-	return out
 }

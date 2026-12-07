@@ -2071,6 +2071,31 @@ testing.Println(e(&v))
 > <repl>:1:19: cannot assign *F to *F (shadowed)
 > "
 
+# --- A by-value use of a forward-declared type whose definition is parked waits for that
+# definition and resolves with it; a use through a pointer needs no layout and resolves at once. ---
+run_repl "forward-type-by-value-waits-for-parked-definition" \
+"import \"pkg/builtins/testing\"
+type F
+type F struct { u U }
+var v F
+func k(x F) int { return 2 }
+var p *F
+type U int
+testing.Println(k(v))
+testing.Println(p == nil)
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > type F parked (pending: U)
+> variable v parked (pending: F)
+> function k parked (pending: F)
+> > type F resolved
+variable v resolved
+function k resolved
+> 2
+> true
+> "
+
 # --- A declaration qualifying a type with an import, typed after a parked declaration that
 # redefines the import's name as a type, waits for it and is checked against it: f's
 # strings is then not a package, while e, checked before, keeps the package. ---

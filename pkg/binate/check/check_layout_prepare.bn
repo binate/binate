@@ -63,9 +63,12 @@ func readyLayout(c @Checker, t @types.Type, pos token.Pos) (bool, bool) {
 // was pushed by; the type last found higher than maxTypeDepth, if any; the position the
 // layout is read at; the batch declarations it is walking (made on first use); the
 // number of times it has met a declaration another read is walking (a cycle,
-// startBatchFrame), whose height it counts as none; and the heights of the
-// declarations it has walked that met one (made on first use), kept for this walk
-// only.
+// startBatchFrame), whose height it counts as none; what its walks of the declarations
+// that met one found (made on first use, noteIncompleteWalk), kept for this walk only;
+// the declarations still being collected (or walked by another read) it has met, the
+// cycle reported (made on first use, noteCollectingMet), as a list for each batch
+// declaration it is walking, the innermost one's from metFloor on; and those whose cycle
+// it has reported (made on first use, reportCycleOnce).
 type prepareMachine struct {
 	frames     @vec.Vec[prepareFrame]
 	seens      @vec.Vec[@layoutVisits]
@@ -76,7 +79,10 @@ type prepareMachine struct {
 	pos        token.Pos
 	walking    @declSet
 	outerMet   int
-	incomplete @table.Table[@ast.Decl, int, instanceDeclHasher, instanceDeclEq]
+	incomplete @table.Table[@ast.Decl, walkRecord, instanceDeclHasher, instanceDeclEq]
+	met        @metList
+	metFloor   int
+	reported   @declSet
 }
 
 // The kinds of a prepareFrame: a type walked by value; the batch's declaration of a
@@ -94,12 +100,13 @@ const (
 // the field to walk next and whether every field walked so far may be read; for a batch
 // declaration, the checker state set aside, whether a demand frame was opened and the
 // declaration collected, its symbol, whether its type is being walked, and the machine's
-// outerMet when its walk began.  A type's height is the number of levels in the longest
-// chain of parts it holds by value -- a struct's fields, an array's element, a named
-// type's underlying type -- counted as a type's nesting depth counts them (a named type
-// and an alias add none, ownLevel): a slice is one level, its element not walked; a type
-// the walk is still inside counts as none, and a declaration prepared already (or walked
-// already by this machine) as the height its walk found.
+// outerMet, count of collections met (metCount) and metFloor when its walk began.  A
+// type's height is the number of levels in the longest chain of parts it holds by value
+// -- a struct's fields, an array's element, a named type's underlying type -- counted as
+// a type's nesting depth counts them (a named type and an alias add none, ownLevel): a
+// slice is one level, its element not walked; a type the walk is still inside counts as
+// none, and a declaration prepared already (or walked already by this machine) as the
+// height its walk found.
 type prepareFrame struct {
 	kind      int
 	t         @types.Type
@@ -114,6 +121,8 @@ type prepareFrame struct {
 	sym       @Symbol
 	walked    bool
 	outerAt   int
+	metAt     int
+	metFloor  int
 }
 
 // newPrepareMachine returns a prepareMachine for a layout read at pos.
@@ -266,20 +275,23 @@ func resumePrepareFrame(c @Checker, m @prepareMachine, top int, f prepareFrame, 
 // startBatchFrame starts the batch declaration frame f, at top: it collects f.d if
 // collection has not reached it, then walks the types it holds by value, in a visited
 // set of its own; it finishes at once when the declaration is prepared (true, the
-// height its walk found; or the height this machine's walk of it found, if that met a
-// declaration another read is walking); when this walk is inside it (true: a type
+// height its walk found), or as this machine's walk of it did, if that met a declaration
+// another read is walking (meetIncompleteWalk); when this walk is inside it (true: a type
 // holding itself by value, which finishBatchFrame reports); when it is being
 // collected, or another read is walking it -- this read is made in the collection of
 // a type it holds by value, its layout depending on its own: a cycle, reported unless
-// the instance being built waits for it (false); or inside a build that waits already
-// (skipDemand: false).
+// the instance being built waits for it (false); when its walk met a declaration still
+// being collected, as it does (meetRecordedCollections); or inside a build that waits
+// already (skipDemand: false).
 func startBatchFrame(c @Checker, m @prepareMachine, top int, f prepareFrame) {
 	var b @DeclBatch = c.Batch
 	var d @ast.Decl = f.d
 	h, prepared := b.TypesPrepared.Get(d)
-	if !prepared && m.incomplete != nil { h, prepared = m.incomplete.Get(d) }
 	if prepared {
 		prepareFrameDone(m, true, h)
+		return
+	}
+	if meetIncompleteWalk(m, d) {
 		return
 	}
 	if m.walking != nil && m.walking.has(d) {
@@ -289,11 +301,15 @@ func startBatchFrame(c @Checker, m @prepareMachine, top int, f prepareFrame) {
 	if b.TypesWalking.has(d) || b.TypesCollecting.has(d) {
 		if b.TypesWalking.has(d) { m.outerMet = m.outerMet + 1 }
 		if !waitForLayoutHere(c) {
-			errCyclicType(c, m.pos, buf.CopyStr(d.Name))
+			reportCycleOnce(c, m, d)
+			noteCollectingMet(m, d)
 		} else if b.TypesWalking.has(d) {
 			noteWalkAwaited(c, d)
 		}
 		prepareFrameDone(m, false, 0)
+		return
+	}
+	if meetRecordedCollections(c, m, d) {
 		return
 	}
 	if skipDemand(c) {
@@ -312,6 +328,9 @@ func startBatchFrame(c @Checker, m @prepareMachine, top int, f prepareFrame) {
 	if m.walking == nil { m.walking = newDeclSet() }
 	m.walking.push(d)
 	f.outerAt = m.outerMet
+	f.metAt = metCount(m)
+	f.metFloor = m.metFloor
+	m.metFloor = f.metAt
 	f.sym = c.Scope.Lookup(d.Name)
 	f.walked = f.sym != nil && f.sym.Type != nil
 	m.frames.Set(top, f)
@@ -330,7 +349,11 @@ func startBatchFrame(c @Checker, m @prepareMachine, top int, f prepareFrame) {
 // instance's build (leaveDemandFrame): the instance waits, the collection is undone and
 // its layout is not read (false).  A walk that met a declaration another read is
 // walking counted it as no height, so d is not prepared, and a later read walks it
-// again; this machine keeps h (m.incomplete), so it walks d once.
+// again; this machine keeps what its walk found (noteIncompleteWalk), so it walks d
+// once.  Nor is d prepared when its walk met a type still being collected (false, the
+// cycle reported): read again while that collection goes on -- by a length's operand
+// typed by its head -- it meets the cycle again, at once (recordMetCollecting), never a
+// layout of the fields collected so far.
 func finishBatchFrame(c @Checker, m @prepareMachine, f prepareFrame, ok bool, h int) {
 	var b @DeclBatch = c.Batch
 	if f.walked { _, _ = m.seens.Pop() }
@@ -339,6 +362,7 @@ func finishBatchFrame(c @Checker, m @prepareMachine, f prepareFrame, ok bool, h 
 	if f.sym != nil {
 		checkCycleUnlessBlocked(c, f.sym.Type, f.d)
 	}
+	var met @[]@ast.Decl = closeMetList(m, f)
 	var waited bool = leaveDemandFrame(c, f.framed)
 	leavePackageDecl(c, f.saved)
 	if waited {
@@ -353,13 +377,11 @@ func finishBatchFrame(c @Checker, m @prepareMachine, f prepareFrame, ok bool, h 
 		b.TypesCollected.push(f.d)
 	}
 	if m.outerMet > f.outerAt {
-		if m.incomplete == nil {
-			m.incomplete = table.NewTable[@ast.Decl, int, instanceDeclHasher, instanceDeclEq](
-					instanceDeclHasher{}, instanceDeclEq{})
-		}
-		m.incomplete.Put(f.d, h)
-	} else {
+		noteIncompleteWalk(m, f.d, ok, h, met)
+	} else if ok {
 		b.TypesPrepared.Put(f.d, h)
+	} else if len(met) > 0 {
+		recordMetCollecting(c, f.d, met, h)
 	}
 	// Its walk done, an instance that waited for it is built (walkHeld).
 	flushLayoutWaits(c)

@@ -1,0 +1,180 @@
+package "pkg/binate/check"
+
+import "pkg/binate/ast"
+import "pkg/binate/buf"
+import "pkg/std/containers/table"
+import "pkg/std/containers/vec"
+
+// Layout reads that meet a type still being collected: a cycle, reported
+// (startBatchFrame), and the declarations whose walk met one are not prepared
+// (finishBatchFrame), so a read once that collection is done walks them again.  While it
+// goes on, a walk of such a declaration would only meet it again, so a read meets it at
+// once (DeclBatch.TypesCycled): neither the paths to the declaration within one read --
+// in a diamond of types holding the same types by value, one walk per path -- nor the
+// reads made during one collection walk it again.  A walk keeps the declarations it met
+// for each batch declaration it is walking without repeats, so a record holds each once,
+// however many paths met it: with a copy for each path, the records of a diamond would
+// double at each level.  A read reports each such cycle once, however often it meets it.
+// A declaration whose walk met one another read is walking is not prepared either, and
+// the read that walked it keeps what its walk found for itself (prepareMachine.incomplete).
+
+// metList is a walk's lists of the declarations still being collected it has met (or
+// walked by another read), one for each batch declaration it is walking, each after the
+// one of the declaration walked around it, without repeats: decls, each with the
+// position of the same declaration's entry before it (prev, -1 for none), and the
+// position of each declaration's last entry (last).
+type metList struct {
+	decls @vec.Vec[@ast.Decl]
+	prev  @vec.Vec[int]
+	last  @table.Table[@ast.Decl, int, instanceDeclHasher, instanceDeclEq]
+}
+
+// walkRecord is what a batch declaration's walk found, for a later meeting of it: its
+// height (h), its result (ok), and the declarations still being collected (or walked by
+// another read) it met.
+type walkRecord struct {
+	h   int
+	ok  bool
+	met @[]@ast.Decl
+}
+
+// noteCollectingMet records in the walk m that it met d, a declaration still being
+// collected (or walked by another read), the cycle reported: in the list of the
+// innermost batch declaration m is walking (from m.metFloor), unless that list holds d
+// already -- its last entry at m.metFloor or after it.
+func noteCollectingMet(m @prepareMachine, d @ast.Decl) {
+	if m.met == nil {
+		m.met = make(metList)
+		m.met.decls = vec.New[@ast.Decl]()
+		m.met.prev = vec.New[int]()
+		m.met.last = table.NewTable[@ast.Decl, int, instanceDeclHasher, instanceDeclEq](
+				instanceDeclHasher{}, instanceDeclEq{})
+	}
+	p, found := m.met.last.Get(d)
+	if found && p >= m.metFloor { return }
+	if !found { p = -1 }
+	m.met.decls.Push(d)
+	m.met.prev.Push(p)
+	m.met.last.Put(d, m.met.decls.Len() - 1)
+}
+
+// metCount returns the length of the walk m's lists of the declarations it has met.
+func metCount(m @prepareMachine) int {
+	if m.met == nil { return 0 }
+	return m.met.decls.Len()
+}
+
+// popMet takes the last entry off the walk m's lists of the declarations it has met.
+func popMet(m @prepareMachine) {
+	d, _ := m.met.decls.Pop()
+	p, _ := m.met.prev.Pop()
+	if p < 0 {
+		_ = m.met.last.Remove(d)
+	} else {
+		m.met.last.Put(d, p)
+	}
+}
+
+// closeMetList ends the list of the declarations that the walk of the batch declaration
+// f.d met (from f.metAt), and returns it, empty when it met none: the list of the batch
+// declaration walked around f.d is the innermost again (f.metFloor), and holds those
+// too, each once.
+func closeMetList(m @prepareMachine, f prepareFrame) @[]@ast.Decl {
+	var none @[]@ast.Decl
+	m.metFloor = f.metFloor
+	var n int = metCount(m) - f.metAt
+	if n <= 0 { return none }
+	var met @[]@ast.Decl = make_slice(@ast.Decl, n)
+	for i := 0; i < n; i++ {
+		met[i] = m.met.decls.Get(f.metAt + i)
+	}
+	for m.met.decls.Len() > f.metAt { popMet(m) }
+	for i := 0; i < n; i++ { noteCollectingMet(m, met[i]) }
+	return met
+}
+
+// reportCycleOnce reports the cycle through d, a declaration still being collected (or
+// walked by another read), at the read m, unless m reported it already: meeting it again
+// -- by another path, or through a record -- would report the same error at the same
+// position.  A report dropped, inside a layout frame that waits, or held, inside a
+// provisional build, is not counted, so a later meeting reports it.
+func reportCycleOnce(c @Checker, m @prepareMachine, d @ast.Decl) {
+	if m.reported != nil && m.reported.has(d) { return }
+	errCyclicType(c, m.pos, buf.CopyStr(d.Name))
+	if layoutFrameBlocked(c) || holding(c) != nil { return }
+	if m.reported == nil { m.reported = newDeclSet() }
+	m.reported.push(d)
+}
+
+// recordMetCollecting records that the walk of the batch declaration d, which gave
+// false with height h, met the declarations still being collected in met (closeMetList).
+func recordMetCollecting(c @Checker, d @ast.Decl, met @[]@ast.Decl, h int) {
+	var b @DeclBatch = c.Batch
+	if b.TypesCycled == nil {
+		b.TypesCycled = table.NewTable[@ast.Decl, walkRecord, instanceDeclHasher, instanceDeclEq](
+				instanceDeclHasher{}, instanceDeclEq{})
+	}
+	var w walkRecord
+	w.h = h
+	w.met = met
+	b.TypesCycled.Put(d, w)
+}
+
+// meetRecordedCollections reports whether the walk of the batch declaration d met a
+// declaration that is still being collected (recordMetCollecting): this read meets each
+// such at once, as a walk of d would -- the instance being built waits for it, or the
+// cycle is reported at the read -- and d's frame is done, false, with the height its walk
+// found.  A record of declarations all collected since is dropped, and d is walked again.
+func meetRecordedCollections(c @Checker, m @prepareMachine, d @ast.Decl) bool {
+	var b @DeclBatch = c.Batch
+	if b.TypesCycled == nil { return false }
+	w, found := b.TypesCycled.Get(d)
+	if !found { return false }
+	var still bool
+	for i := 0; i < len(w.met); i++ {
+		var e @ast.Decl = w.met[i]
+		if !b.TypesCollecting.has(e) { continue }
+		still = true
+		if waitForLayoutHere(c) { break }
+		reportCycleOnce(c, m, e)
+		noteCollectingMet(m, e)
+	}
+	if !still {
+		_ = b.TypesCycled.Remove(d)
+		return false
+	}
+	prepareFrameDone(m, false, w.h)
+	return true
+}
+
+// noteIncompleteWalk records in the walk m what its walk of the batch declaration d
+// found -- a walk that met a declaration another read is walking, its result ok, its
+// height h and the declarations it met in met -- so m walks d once (meetIncompleteWalk).
+func noteIncompleteWalk(m @prepareMachine, d @ast.Decl, ok bool, h int, met @[]@ast.Decl) {
+	if m.incomplete == nil {
+		m.incomplete = table.NewTable[@ast.Decl, walkRecord, instanceDeclHasher, instanceDeclEq](
+				instanceDeclHasher{}, instanceDeclEq{})
+	}
+	var w walkRecord
+	w.h = h
+	w.ok = ok
+	w.met = met
+	m.incomplete.Put(d, w)
+}
+
+// meetIncompleteWalk reports whether the walk m has walked the batch declaration d
+// already, that walk meeting a declaration another read is walking (noteIncompleteWalk):
+// d's frame is done as that walk was, and the walks around it meet what it met -- a
+// declaration another read is walking (outerMet), so they are not prepared either, and
+// the declarations still being collected.  Done as prepared, a type holding d would be
+// prepared while that read's walk goes on, and a later read would take its layout from
+// the fields collected so far.
+func meetIncompleteWalk(m @prepareMachine, d @ast.Decl) bool {
+	if m.incomplete == nil { return false }
+	w, found := m.incomplete.Get(d)
+	if !found { return false }
+	m.outerMet = m.outerMet + 1
+	for i := 0; i < len(w.met); i++ { noteCollectingMet(m, w.met[i]) }
+	prepareFrameDone(m, w.ok, w.h)
+	return true
+}

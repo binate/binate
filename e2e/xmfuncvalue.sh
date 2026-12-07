@@ -12,6 +12,8 @@
 #     is exactly what makes this a genuine regression pin, not a false pass).
 #   - TrampolineScalar for a scalar value (the control: the scalar path must stay
 #     correct).
+# and native code holding the LAST reference to a bytecode capturing closure,
+# whose release calls the destructor in the closure's vtable slot 0.
 #
 # This is the counterpart of xmiface.sh (which covers VM-caller -> NATIVE-callee
 # interface dispatch); here the caller is NATIVE and the callee is BYTECODE, so
@@ -68,6 +70,16 @@ func ApplyScalar(f @func() int) int
 // over-release or leak of the closure's captured managed value accumulates into
 // an observable refcount imbalance.
 func CallN(f @func() int, n int) int
+
+// Keep stores f in a package variable, taking a reference to it, so native code
+// may hold a bytecode closure's last reference.
+func Keep(f @func() int)
+
+// CallKept calls the function value Keep stored.
+func CallKept() int
+
+// Drop releases the function value Keep stored.
+func Drop()
 EOF
 
 cat > "$L_ROOT/pkg/xmfv/xmfv.bn" <<'EOF'
@@ -90,6 +102,21 @@ func CallN(f @func() int, n int) int {
 		r = f()
 	}
 	return r
+}
+
+var kept @func() int
+
+func Keep(f @func() int) {
+	kept = f
+}
+
+func CallKept() int {
+	return kept()
+}
+
+func Drop() {
+	var none @func() int
+	kept = none
 }
 EOF
 
@@ -284,6 +311,55 @@ func main() {
 }
 EOF
 
+# ---- last-reference program: native code releases a bytecode CAPTURING closure ----
+# A bytecode closure handed to native xmfv.Keep outlives the VM's own copies, so
+# native code releases its last reference: rt.RefDec calls the destructor in the
+# closure's vtable slot 0, which must release the closure's struct -- the captured
+# Box goes back to refcount 1 -- rather than crash.  A closure over an int alone
+# has no managed captures; a second one, measured with rt.LiveBlocks, shows its
+# record and struct freed (0).
+cat > "$TMP/prog3.bn" <<'EOF'
+package "main"
+
+import "pkg/builtins/rt"
+import "pkg/builtins/testing"
+import "pkg/xmfv"
+
+type Box struct { N int }
+
+// keepBox hands native code a closure capturing c; the VM's copies of it are
+// released when keepBox returns.
+func keepBox(c @Box) {
+	var f @func() int = func() int { return c.N }
+	xmfv.Keep(f)
+}
+
+// keepInt hands native code a closure capturing n alone.
+func keepInt(n int) {
+	var f @func() int = func() int { return n + 1 }
+	xmfv.Keep(f)
+}
+
+func main() {
+	var c @Box = make(Box)
+	c.N = 42
+	var cp *uint8 = bit_cast(*uint8, c)
+	keepBox(c)
+	testing.Println(rt.Refcount(cp)) // 2: c and the closure's capture
+	testing.Println(xmfv.CallKept()) // 42
+	keepInt(7) // native code releases the Box closure's last reference
+	testing.Println(rt.Refcount(cp)) // 1
+	testing.Println(xmfv.CallKept()) // 8
+	xmfv.Drop()
+	var base int = rt.LiveBlocks()
+	keepInt(9)
+	var r int = xmfv.CallKept()
+	xmfv.Drop()
+	testing.Println(rt.LiveBlocks() - base) // 0: the record and its struct freed
+	testing.Println(r) // 10
+}
+EOF
+
 # ---- build gen1, then the host (with the fixture on the search paths) ----
 build_gen1
 IFACES="$("$BINATE_DIR/scripts/binate-paths.sh" --iface --base "$BINATE_DIR" --prepend "$I_ROOT")"
@@ -334,6 +410,16 @@ check_eq "cross-mode-captured-funcvalue-refcount-balance" "$out" "1
 2
 42
 2"
+
+# Native code releasing a bytecode closure's last reference calls the destructor
+# in its vtable slot 0; a slot holding no callable handle faults after the 42 line.
+out=$("$HOST_BIN" "$TMP/prog3.bn" "$IFACES" "$IMPLS" 2>&1) || true
+check_eq "cross-mode-closure-last-release-native" "$out" "2
+42
+1
+8
+0
+10"
 
 echo ""
 echo "=== Summary: $PASSES passed, $FAILS failed ==="

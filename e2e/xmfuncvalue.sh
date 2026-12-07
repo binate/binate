@@ -13,7 +13,9 @@
 #   - TrampolineScalar for a scalar value (the control: the scalar path must stay
 #     correct).
 # and native code holding the LAST reference to a bytecode capturing closure,
-# whose release calls the destructor in the closure's vtable slot 0.
+# whose release calls the destructor in the closure's vtable slot 0, and a native
+# call of a bytecode function whose first frame does not fit the VM's stack, where
+# the trampoline releases the arguments the callee would have owned.
 #
 # This is the counterpart of xmiface.sh (which covers VM-caller -> NATIVE-callee
 # interface dispatch); here the caller is NATIVE and the callee is BYTECODE, so
@@ -80,10 +82,36 @@ func CallKept() int
 
 // Drop releases the function value Keep stored.
 func Drop()
+
+type Box struct {
+	N int
+}
+
+// W holds a managed pointer, so a by-value W argument is one its callee owns.
+type W struct {
+	B @Box
+}
+
+interface Getter {
+	Get() int
+}
+
+func (b *Box) Get() int
+
+impl *Box : Getter
+
+// CallW calls f with a W holding b, and prints how far the call moved b's refcount.
+func CallW(f @func(W) int, b @Box) int
+
+// CallG calls f with b as a Getter, and prints how far the call moved b's refcount.
+func CallG(f @func(@Getter) int, b @Box) int
 EOF
 
 cat > "$L_ROOT/pkg/xmfv/xmfv.bn" <<'EOF'
 package "pkg/xmfv"
+
+import "pkg/builtins/rt"
+import "pkg/builtins/testing"
 
 func ApplyMR(f @func() (int, int)) int {
 	var a int
@@ -117,6 +145,27 @@ func CallKept() int {
 func Drop() {
 	var none @func() int
 	kept = none
+}
+
+func (b *Box) Get() int { return b.N }
+
+func CallW(f @func(W) int, b @Box) int {
+	var p *uint8 = bit_cast(*uint8, b)
+	var w W
+	w.B = b
+	var before int = rt.Refcount(p)
+	var r int = f(w)
+	testing.Println(rt.Refcount(p) - before)
+	return r
+}
+
+func CallG(f @func(@Getter) int, b @Box) int {
+	var p *uint8 = bit_cast(*uint8, b)
+	var g @Getter = b
+	var before int = rt.Refcount(p)
+	var r int = f(g)
+	testing.Println(rt.Refcount(p) - before)
+	return r
 }
 EOF
 
@@ -360,6 +409,57 @@ func main() {
 }
 EOF
 
+# ---- owned-argument programs: a callee that never starts ----
+# Native code hands a bytecode function an argument the callee owns -- a W (a copy
+# whose @Box field it RefIncs) or a @Getter (a reference it acquires).  smallW /
+# smallG start and release it themselves; bigW / bigG have a first frame (an array
+# of 4,000,000 ints) that does not fit the VM's 8 MiB stack, so the call faults
+# before they start, and the trampoline must release it: the Box's refcount is back
+# where it was (0) in both cases, then the fault ends the program.
+cat > "$TMP/prog4.bn" <<'EOF'
+package "main"
+
+import "pkg/builtins/testing"
+import "pkg/xmfv"
+
+func smallW(w xmfv.W) int { return w.B.N }
+
+func bigW(w xmfv.W) int {
+	var a [4000000]int
+	a[0] = w.B.N
+	return a[0]
+}
+
+func main() {
+	var b @xmfv.Box = make(xmfv.Box)
+	b.N = 5
+	testing.Println(xmfv.CallW(smallW, b)) // 0, then 5
+	testing.Println(xmfv.CallW(bigW, b)) // 0, then the fault
+}
+EOF
+
+cat > "$TMP/prog5.bn" <<'EOF'
+package "main"
+
+import "pkg/builtins/testing"
+import "pkg/xmfv"
+
+func smallG(g @xmfv.Getter) int { return g.Get() }
+
+func bigG(g @xmfv.Getter) int {
+	var a [4000000]int
+	a[0] = g.Get()
+	return a[0]
+}
+
+func main() {
+	var b @xmfv.Box = make(xmfv.Box)
+	b.N = 6
+	testing.Println(xmfv.CallG(smallG, b)) // 0, then 6
+	testing.Println(xmfv.CallG(bigG, b)) // 0, then the fault
+}
+EOF
+
 # ---- build gen1, then the host (with the fixture on the search paths) ----
 build_gen1
 IFACES="$("$BINATE_DIR/scripts/binate-paths.sh" --iface --base "$BINATE_DIR" --prepend "$I_ROOT")"
@@ -420,6 +520,20 @@ check_eq "cross-mode-closure-last-release-native" "$out" "2
 8
 0
 10"
+
+# A bytecode callee that never starts (its first frame does not fit): the
+# trampoline releases the W / @Getter it was handed, so the Box's refcount moves by
+# 0, as after smallW / smallG; without the release it moves by 1 (a leak).
+out=$("$HOST_BIN" "$TMP/prog4.bn" "$IFACES" "$IMPLS" 2>&1) || true
+check_eq "cross-mode-unstarted-callee-releases-struct-arg" "$out" "0
+5
+0
+runtime error: stack overflow"
+out=$("$HOST_BIN" "$TMP/prog5.bn" "$IFACES" "$IMPLS" 2>&1) || true
+check_eq "cross-mode-unstarted-callee-releases-iface-arg" "$out" "0
+6
+0
+runtime error: stack overflow"
 
 echo ""
 echo "=== Summary: $PASSES passed, $FAILS failed ==="

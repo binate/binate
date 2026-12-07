@@ -1,0 +1,314 @@
+package "pkg/binate/check"
+
+import "pkg/binate/ast"
+import "pkg/binate/types"
+import "pkg/std/containers/table"
+import "pkg/std/containers/vec"
+import "pkg/stdx/slices"
+
+// A `len` operand's head chain goes on through a named type of the batch not collected
+// yet as it goes on through a pending alias (lenChainType): through its declaration's
+// type, to the array whose length the length reads -- of a named type, its underlying
+// type's (spec decl.var.type-acyclic) -- so that array's element type, which may read
+// the constant the length is part of (`type T2 = [K]uint8`, `type S [3]T2`,
+// `const K = 16 + len(S{})`), is not resolved, nor the named type collected for it.  A
+// chain that reaches no such array has the named type itself, resolved in full.  The
+// by-name walk reads ahead what a named type's chain reads (stepHeadNamed) and keeps the
+// chain (HeadNamedTypes.Chains), so a chain of named types whose array lengths each read
+// the next is resolved with no recursion.
+
+// HeadNamedTypes is what a `len` operand's head chain needs of one declaration batch's
+// named types, not aliases nor generic (PendingAliases.Named): their declarations
+// (Decls), what their names were bound to when the batch began -- their placeholders
+// (Placeholders) --, the ones a chain is following through (Following), and each one's
+// chain, resolved ahead and kept (Chains).  Index maps each name to its declaration's
+// index, its keys borrowing the declarations' names.
+type HeadNamedTypes struct {
+	Decls        @[]@ast.Decl
+	Placeholders @[]@types.Type
+	Following    @[]bool
+	Chains       @[]@types.Type
+	Index        @table.Table[*[]readonly char, int, ScopeNameHasher, ScopeNameEq]
+}
+
+// newHeadNamedTypes returns the named types decls declare (groups included), their names
+// bound in c.Scope.
+func newHeadNamedTypes(c @Checker, decls *[]@ast.Decl) @HeadNamedTypes {
+	var h @HeadNamedTypes = make(HeadNamedTypes)
+	var found @vec.Vec[@ast.Decl] = vec.New[@ast.Decl]()
+	collectHeadNamedDecls(found, decls)
+	var n int = found.Len()
+	h.Decls = found.Items()
+	h.Placeholders = make_slice(@types.Type, n)
+	h.Following = make_slice(bool, n)
+	h.Chains = make_slice(@types.Type, n)
+	h.Index = table.NewTable[*[]readonly char, int, ScopeNameHasher, ScopeNameEq](
+			ScopeNameHasher{}, ScopeNameEq{})
+	for i := 0; i < n; i++ {
+		_, _ = h.Index.GetOrPut(h.Decls[i].Name, i)
+		var sym @Symbol = c.Scope.Lookup(h.Decls[i].Name)
+		if sym != nil { h.Placeholders[i] = sym.Type }
+	}
+	return h
+}
+
+// collectHeadNamedDecls appends decls' named type declarations to found: not an alias, a
+// generic type, a forward declaration (a `.bni`'s opaque `type T`) nor a blank one.
+func collectHeadNamedDecls(found @vec.Vec[@ast.Decl], decls *[]@ast.Decl) {
+	for i := 0; i < len(decls); i++ {
+		var d @ast.Decl = decls[i]
+		if d.Kind == ast.DECL_GROUP {
+			collectHeadNamedDecls(found, d.Decls)
+			continue
+		}
+		if d.Kind != ast.DECL_TYPE || d.IsAlias || d.IsForward || len(d.TypeParams) > 0 ||
+				d.TypeRef == nil || isBlank(d.Name) {
+			continue
+		}
+		found.Push(d)
+	}
+}
+
+// lenChainNamed returns the index of the named type the type expression te names, when a
+// `len` operand's head chain goes on through it (lenChainType): named plainly, one
+// lenChainNamedNamed gives; or -1.
+func lenChainNamed(c @Checker, te @ast.TypeExpr) int {
+	if te == nil || te.Kind != ast.TEXPR_NAMED || len(te.Pkg) > 0 || len(te.TypeArgs) > 0 {
+		return -1
+	}
+	return lenChainNamedNamed(c, te.Name)
+}
+
+// lenChainNamedNamed returns the index of the named type name, as a `len` operand's head
+// chain reads it (lenChainNamed): a named type of the batch's own package not collected
+// yet -- being collected included -- where name still reaches its own binding (its
+// placeholder); or -1.
+func lenChainNamedNamed(c @Checker, name *[]readonly char) int {
+	var reg @PendingAliases = c.PendingAliases
+	if reg == nil || reg.Named == nil || !types.CharEq(c.curPkgPath, reg.PkgPath) { return -1 }
+	i, ok := reg.Named.Index.Get(name)
+	if !ok { return -1 }
+	var p @types.Type = reg.Named.Placeholders[i]
+	var bound @Symbol = c.Scope.Lookup(name)
+	if p == nil || p.Kind != types.TYP_NAMED || p.Underlying != nil || bound == nil ||
+			bound.Type != p || headNamedCollected(c, reg.Named.Decls[i]) {
+		return -1
+	}
+	return i
+}
+
+// lenChainPlaceholder returns the index of the named type of the batch not collected yet
+// whose placeholder the type t, resolved in full, stands for through aliases, `readonly`
+// and named types' underlying types -- a named type collected before the one it is
+// declared as (`type C A`, C collected first, holds A's placeholder), or an alias resolved
+// to one -- so that a `len` operand's head chain goes on through that type's declaration
+// (lenChainType); or -1.
+func lenChainPlaceholder(c @Checker, t @types.Type) int {
+	var reg @PendingAliases = c.PendingAliases
+	if t == nil || reg == nil || reg.Named == nil { return -1 }
+	var p @types.Type = types.StripWrappers(t)
+	if p == nil || p.Kind != types.TYP_NAMED || p.Underlying != nil { return -1 }
+	i, ok := reg.Named.Index.Get(p.Name)
+	if !ok || !same(reg.Named.Placeholders[i], p) || headNamedCollected(c, reg.Named.Decls[i]) {
+		return -1
+	}
+	return i
+}
+
+// headNamedCollected reports whether the named type d is collected -- in a `.bni`,
+// resolved -- though its placeholder has no underlying type: one whose cycle is reported.
+func headNamedCollected(c @Checker, d @ast.Decl) bool {
+	if inBniBuild(c) { return bniTypeResolved(c, d) }
+	return c.Batch != nil && c.Batch.TypesCollected.has(d)
+}
+
+// lenChainGeneric returns the head type of an instance, with nargs type arguments, of the
+// generic type name -- of the package qualifier names, or else the one in scope, as
+// resolveTypeInstantiation finds it -- along the chain a `len` operand's head reads it
+// through (lenChainType), while a batch is resolved: its declaration's type along its
+// chain, in its declaration's scope, its type parameters standing for themselves.  The
+// instance's underlying type is that type with its type parameters bound to the type
+// arguments, so when the chain reaches an array whose length reads none of them, that
+// length is the instance's, and the type arguments, which may read the constant the length
+// is part of (`type GA[E any] [3]E`, `type T2 = [K]uint8`, `const K = 16 + len(GA[T2]{})`),
+// are not resolved.  It returns nil -- the instance then resolved in full -- for a name
+// that is no generic type, an interface or one whose declaration is being followed
+// already (genericState.HeadChainDecls), and for a chain that reaches no array, an invalid
+// one or one whose length reads a type parameter (`[sizeof(E)]uint8`).  It needs no batch:
+// a constant no declaration reads is resolved once they are collected.
+func lenChainGeneric(c @Checker, qualifier *[]readonly char, name *[]readonly char,
+		nargs int) @types.Type {
+	var declPkg @[]char
+	var named bool = true
+	if len(qualifier) > 0 { declPkg, named = resolveQualifiedGenericDeclPkg(c, qualifier, name) }
+	var d @ast.Decl
+	var isIface bool
+	if named { d, isIface = lookupGenericHead(c, declPkg, name) }
+	if d == nil || isIface || d.TypeRef == nil || d.IsAlias || len(d.TypeParams) != nargs ||
+			headGenericFollowed(c, d) {
+		return nil
+	}
+	c.Generics.HeadChainDecls = slices.Append[@ast.Decl](c.Generics.HeadChainDecls, d)
+	var saved @Scope = c.Scope
+	var savedPkgPath @[]char = c.curPkgPath
+	var savedDeriving bool = c.Generics.DerivingInstanceSig
+	var savedSpeculative bool = c.Generics.Speculative
+	c.Generics.DerivingInstanceSig = true
+	c.Generics.Speculative = true
+	var defScope @Scope = lookupGenericDeclScope(c, d)
+	if defScope != nil {
+		c.Scope = NewScope(defScope)
+	} else {
+		pushScope(c)
+	}
+	c.curPkgPath = genericTypeDeclPkg(c, d)
+	for i := 0; i < len(d.TypeParams); i++ {
+		if !isBlank(d.TypeParams[i].Name) {
+			var unconstrained @types.Type
+			defineType(c.Scope, d.TypeParams[i].Name,
+					MakeTypeParamType(d.TypeParams[i].Name, bit_cast(*uint8, d), i, unconstrained))
+		}
+	}
+	var t @types.Type = lenChainType(c, d.TypeRef)
+	c.Scope = saved
+	c.curPkgPath = savedPkgPath
+	c.Generics.Speculative = savedSpeculative
+	c.Generics.DerivingInstanceSig = savedDeriving
+	c.Generics.HeadChainDecls = c.Generics.HeadChainDecls[0:len(c.Generics.HeadChainDecls) - 1]
+	if t == nil || isErrType(t) { return nil }
+	var u @types.Type = types.StripWrappers(t)
+	if u == nil || u.Kind != types.TYP_ARRAY || u.ArrayLenDependent { return nil }
+	return t
+}
+
+// headGenericFollowed reports whether a `len` operand's head chain is following through
+// the generic type d's declaration (lenChainGeneric).
+func headGenericFollowed(c @Checker, d @ast.Decl) bool {
+	var ds @[]@ast.Decl = c.Generics.HeadChainDecls
+	for i := 0; i < len(ds); i++ {
+		if same(ds[i], d) { return true }
+	}
+	return false
+}
+
+// lenChainOnward returns the head type t of a `len` operand -- a call's result, resolved
+// in full or kept -- on along the chain its length reads through the named type of the
+// batch not collected yet that t stands for (lenChainPlaceholder: a result `C` with `type
+// C A`, C collected first): that type's chain (lenChainType), in its declaration's scope,
+// when it reaches an array; else t.
+func lenChainOnward(c @Checker, t @types.Type) @types.Type {
+	var n int = lenChainPlaceholder(c, t)
+	if n < 0 { return t }
+	var d @ast.Decl = c.PendingAliases.Named.Decls[n]
+	var te @ast.TypeExpr = make(ast.TypeExpr)
+	te.Kind = ast.TEXPR_NAMED
+	te.Name = d.Name
+	te.Pos = d.Pos
+	var saved @Scope = c.Scope
+	c.Scope = aliasDeclScope(c, d)
+	var r @types.Type = lenChainType(c, te)
+	c.Scope = saved
+	if r == nil || !lenChainReachesArray(r) { return t }
+	return r
+}
+
+// lenChainReachesArray reports whether the head type t (lenChainType) reaches the array
+// whose length a `len` reads -- through aliases, `readonly` and named types' underlying
+// types -- or is the error type, its error reported.
+func lenChainReachesArray(t @types.Type) bool {
+	if isErrType(t) { return true }
+	var p @types.Type = types.StripWrappers(t)
+	return p != nil && p.Kind == types.TYP_ARRAY
+}
+
+// resolveHeadNamedOnDemand resolves the chain of the named type name, which a `len`
+// operand's head chain goes on through (lenChainType), on the by-name walk
+// (stepHeadNamed), as resolveHeadAliasOnDemand resolves an alias's -- none inside a
+// build that waits already (skipDemand).
+func resolveHeadNamedOnDemand(c @Checker, name @[]char) {
+	if skipDemand(c) { return }
+	_ = byNamePushHere(c, byNameHeadNamed, name)
+	byNameRun(c)
+}
+
+// pushHeadNamedFrom starts, from the running call k, the call that resolves the chain of
+// the named type name, read as a `len` operand's head chain reads it (readHeadNamed),
+// ahead (stepHeadNamed), and reports what follows, as pushHeadAliasFrom does: one whose
+// chain is kept, that the chain does not follow, or whose chain resolved now is not kept
+// (headChainsKept), needs nothing; one being followed is
+// left to the read that names it, which resolves it in full, so it and the reads after it
+// stay in place.
+func pushHeadNamedFrom(c @Checker, k @byNameCall, name @[]char) int {
+	var i int = lenChainNamedNamed(c, name)
+	if i < 0 || c.PendingAliases.Named.Chains[i] != nil || !headChainsKept(c) { return byNameReadNext }
+	if c.PendingAliases.Named.Following[i] { return byNameReadStop }
+	_ = byNameCallFrom(k, byNameHeadNamed, name)
+	return byNameReadPushed
+}
+
+// stepHeadNamed runs the call k for the chain of a named type, read by a `len` operand's
+// head (pushHeadNamedFrom), to its next call or its end.
+func stepHeadNamed(c @Checker, k @byNameCall) {
+	if k.pc == byNameStart {
+		if !startHeadNamed(c, k) {
+			byNameReturn(k)
+			return
+		}
+		k.pc = byNameLoopReads
+	}
+	if inBniBuild(c) {
+		if stepBniReadsAhead(c, k) { return }
+	} else if stepReadsAhead(c, k) {
+		return
+	}
+	finishHeadNamed(c, k)
+	byNameReturn(k)
+}
+
+// startHeadNamed starts the chain call k, and reports whether it does: for a named type a
+// `len` operand's head chain follows (lenChainNamedNamed), its chain not kept and not
+// being followed, where a chain resolved now is kept (headChainsKept) -- not one declared
+// as a type that is no array (lenChainNeverArray), which the chain stops at, resolving
+// the named type in full where it reads it.  The type is marked as being followed, its
+// declaration's scope entered, and what its chain reads found (k.reads).
+func startHeadNamed(c @Checker, k @byNameCall) bool {
+	var i int = lenChainNamedNamed(c, k.name)
+	if i < 0 || !headChainsKept(c) { return false }
+	var reg @PendingAliases = c.PendingAliases
+	var h @HeadNamedTypes = reg.Named
+	if h.Chains[i] != nil || h.Following[i] { return false }
+	var te @ast.TypeExpr = h.Decls[i].TypeRef
+	for te != nil && (te.Kind == ast.TEXPR_PAREN || te.Kind == ast.TEXPR_CONST) {
+		te = te.Base
+	}
+	if lenChainNeverArray(te) { return false }
+	k.alias = i
+	k.reg = reg
+	k.scope = c.Scope
+	h.Following[i] = true
+	c.Scope = aliasDeclScope(c, h.Decls[i])
+	collectLenChainReads(c, h.Decls[i].TypeRef, &k.reads)
+	return true
+}
+
+// finishHeadNamed resolves the chain of the named type of the call k, what it reads
+// resolved (lenChainType) -- the named type itself when that reaches no array --, keeps
+// it (Chains) as finishHeadAlias keeps an alias's, and leaves the type's scope.
+func finishHeadNamed(c @Checker, k @byNameCall) {
+	var h @HeadNamedTypes = k.reg.Named
+	var te @ast.TypeExpr = h.Decls[k.alias].TypeRef
+	var m placeholderMark = markPlaceholders(c)
+	var t @types.Type = lenChainType(c, te)
+	if t != nil && !lenChainReachesArray(t) {
+		t = h.Placeholders[k.alias]
+	}
+	var waits bool = resolutionWaits(c)
+	if waits {
+		ast.ClearTypeExprAnnotations(te)
+	}
+	h.Following[k.alias] = false
+	c.Scope = k.scope
+	if t != nil && !waits && !placeholderSince(c, m) && headChainsKept(c) {
+		h.Chains[k.alias] = t
+	}
+}

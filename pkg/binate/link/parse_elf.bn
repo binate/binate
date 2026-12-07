@@ -63,93 +63,6 @@ func normFlags(shflags int) int {
 	return f
 }
 
-// parseSymbols reads the object's .symtab (SHT_SYMTAB) into an InputSymbol slice,
-// keeping symbols in symtab order (index 0 is the null symbol, an absolute 0) so a
-// relocation's symbol index maps directly.  A symbol's defining section is mapped
-// from the ELF section index through elfToMy; an undefined external gets -1.  The
-// symtab and its linked .strtab lie in ranges the caller (ReadObject) has already
-// validated against dlen; readCStr additionally caps every name at dlen.  Also returns each
-// symbol's ELF section index (0 for none: undefined, absolute, common, or a reserved or
-// out-of-range index), which tells a symbol defined in a section the reader drops (elfToMy -1)
-// from an undefined one.
-func parseSymbols(data *[]readonly uint8, dlen int, fmt elfFmt, shoff int, shentsize int, shnum int,
-		elfToMy *[]readonly int) (@[]InputSymbol, @[]int, bool) {
-	var symSh int = -1
-	for i := 0; i < shnum; i++ {
-		var sh int = shoff + i * shentsize
-		if cast(int, u32(data, sh + 4)) == SHT_SYMTAB { symSh = sh; break }
-	}
-	if symSh < 0 { return make_slice(InputSymbol, 0), make_slice(int, 0), true }
-
-	symOff, ooOk := readOffC(data, symSh + fmt.ShOffset, fmt.Is64) // sh_offset
-	symSize, osOk := readOffC(data, symSh + fmt.ShSize, fmt.Is64) // sh_size
-	entsize, oeOk := readOffC(data, symSh + fmt.ShEntsize, fmt.Is64) // sh_entsize (Elf{32,64}_Sym)
-	var strIdx int = cast(int, u32(data, symSh + fmt.ShLink)) // sh_link -> the linked .strtab
-	if !ooOk || !osOk || !oeOk || entsize < fmt.SymEntBase || strIdx < 0 || strIdx >= shnum {
-		return make_slice(InputSymbol, 0), make_slice(int, 0), false
-	}
-	// The linked .strtab's sh_offset.
-	strOff, soOk := readOffC(data, shoff + strIdx * shentsize + fmt.ShOffset, fmt.Is64)
-	if !soOk { return make_slice(InputSymbol, 0), make_slice(int, 0), false }
-
-	var count int = symSize / entsize
-	var syms @[]InputSymbol = make_slice(InputSymbol, count)
-	var defShndx @[]int = make_slice(int, count)
-	for i := 0; i < count; i++ {
-		if i == 0 {
-			// The null symbol (STN_UNDEF), which a relocation against no symbol names (GNU as's
-			// `jmp 0x1000`).  The gABI reserves the entry and has such a relocation use 0 as the
-			// symbol's value: read it as an absolute 0, local and unnamed, whatever its bytes say.
-			syms[0].Name = make_slice(char, 0)
-			syms[0].Abs = true
-			syms[0].SecIndex = -1
-			continue
-		}
-		var e int = symOff + i * entsize
-		var nameOff int = cast(int, u32(data, e + fmt.SymName))
-		var info int = cast(int, data[e + fmt.SymInfo]) // st_info: binding = info >> 4
-		var vis int = cast(int, data[e + fmt.SymOther]) & 3 // st_other: the visibility
-		var shndx int = u16(data, e + fmt.SymShndx)
-		var value uint64 = readU64C(data, e + fmt.SymValue, fmt.Is64) // st_value
-		var size uint64 = readU64C(data, e + fmt.SymSize, fmt.Is64) // st_size
-
-		var sym InputSymbol
-		if nameOff == 0 {
-			sym.Name = make_slice(char, 0)
-		} else {
-			sym.Name = readCStr(data, strOff + nameOff, dlen)
-		}
-		sym.Binding = info >> 4
-		sym.Hidden = vis == STV_HIDDEN || vis == STV_INTERNAL
-		sym.Func = (info & 0xf) == STT_FUNC
-		sym.Value = value
-		sym.Size = size
-		if shndx == SHN_COMMON {
-			// A tentative definition (C `int x;`): st_value is its required alignment
-			// (kept in Value), st_size its byte count (Size).  It occupies no section
-			// until a *(COMMON) placement allocates it, so SecIndex stays -1, but Common
-			// distinguishes it from an ordinary undefined external.
-			sym.Common = true
-			sym.SecIndex = -1
-		} else if shndx == SHN_ABS {
-			// A defined absolute symbol (an assembler constant): no section, its whole value.
-			sym.Abs = true
-			sym.AbsValue = cast(uint64, u32(data, e + fmt.SymValue))
-			if fmt.Is64 {
-				sym.AbsValue = sym.AbsValue | (cast(uint64, u32(data, e + fmt.SymValue + 4)) << 32)
-			}
-			sym.SecIndex = -1
-		} else if shndx == SHN_UNDEF || shndx >= shnum {
-			sym.SecIndex = -1
-		} else {
-			sym.SecIndex = elfToMy[shndx]
-			defShndx[i] = shndx
-		}
-		syms[i] = sym
-	}
-	return syms, defShndx, true
-}
-
 // relEntBase returns the smallest valid entry size for a relocation section of the
 // given ELF type (SHT_REL vs SHT_RELA) in the given class, or -1 if the type is not
 // a relocation section.
@@ -344,12 +257,15 @@ func readObjectBytes(data *[]readonly uint8,
 	var machine int = u16(data, 18)
 	shoff, shoffOk := readOffC(data, fmt.EShoff, fmt.Is64) // e_shoff
 	var shentsize int = u16(data, fmt.EShentsize)
-	var shnum int = u16(data, fmt.EShnum)
-	var shstrndx int = u16(data, fmt.EShstrndx)
-	if !shoffOk || shoff == 0 || shnum == 0 { return none, "object has no section headers" }
+	if !shoffOk || shoff == 0 { return none, "object has no section headers" }
+	// e_shnum and e_shstrndx, or section header 0's fields where they say so (elfSectionCount).
+	shnum, shstrndx := elfSectionCount(data, fmt, shoff)
+	if shnum == 0 { return none, "object has no section headers" }
 	if shentsize < fmt.ShEntBase { return none, "unsupported section-header entry size" }
-	if !rangeOk(shoff, shnum * shentsize, dlen) { return none, "section-header table out of range" }
-	if shstrndx >= shnum { return none, "section-name table index out of range" }
+	if shnum > dlen / shentsize || !rangeOk(shoff, shnum * shentsize, dlen) {
+		return none, "section-header table out of range"
+	}
+	if shstrndx < 0 || shstrndx >= shnum { return none, "section-name table index out of range" }
 
 	// Validate every section's on-disk extent so later field reads are in range.
 	for i := 0; i < shnum; i++ {
@@ -444,8 +360,8 @@ func readObjectBytes(data *[]readonly uint8,
 	obj.Machine = machine
 	if machine == EM_ARM { obj.ArmBlx = elfArmBlx(data, fmt, shoff, shentsize, shnum) }
 	obj.Sections = secs
-	syms, defShndx, symOk := parseSymbols(data, dlen, fmt, shoff, shentsize, shnum, elfToMy)
-	if !symOk { return none, "ELF symbol table out of representable range" }
+	syms, defShndx, symErr := parseSymbols(data, dlen, fmt, shoff, shentsize, shnum, elfToMy)
+	if len(symErr) != 0 { return none, symErr }
 	obj.Symbols = syms
 	rels, relErr := parseRelocs(data, fmt, shoff, shentsize, shnum, elfToMy)
 	if len(relErr) != 0 { return none, relErr }

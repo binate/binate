@@ -95,6 +95,28 @@ build_run() {
         exit 1
     fi
     echo "PASS: $_label — ran under dyld+ASLR and exited 42 (rebase applied)"
+    # strip rewrites __LINKEDIT and re-signs the linker's ad-hoc signature: it takes the pieces
+    # only as ld64 lays them out (abutting, with LC_DYSYMTAB), or writes a file the kernel kills
+    # -- and exits 0 then too, so the stripped program's signature is checked and it is run.
+    cp "$_out" "$_out.stripped"
+    if ! strip "$_out.stripped" > "$TMP/strip_$_label.log" 2>&1; then
+        echo "FAIL: strip of the $_label output failed" >&2
+        cat "$TMP/strip_$_label.log" >&2
+        exit 1
+    fi
+    if ! codesign -v "$_out.stripped" > "$TMP/codesign_$_label.log" 2>&1; then
+        echo "FAIL: the stripped $_label output's signature is invalid" >&2
+        cat "$TMP/strip_$_label.log" "$TMP/codesign_$_label.log" >&2
+        exit 1
+    fi
+    _code=0
+    "$_out.stripped" || _code=$?
+    if [ "$_code" != 42 ]; then
+        echo "FAIL: $_label stripped program expected exit 42, got $_code" >&2
+        cat "$TMP/strip_$_label.log" >&2
+        exit 1
+    fi
+    echo "PASS: $_label — strip's output runs and exits 42"
 }
 
 # native: no clang at all.  llvm (default backend): clang COMPILES the object (bnld drops

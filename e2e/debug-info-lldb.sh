@@ -11,7 +11,9 @@
 #   - stopped on the function's first statement's line, and stopped by a breakpoint on
 #     the function (by its linkage name: lldb finds no function by the debug name
 #     `main.add`), lldb reads the function's parameters, a struct one included: the
-#     setup of their frame slots comes before the first location in the function.
+#     setup of their frame slots comes before the first location in the function;
+#   - at -O1, a breakpoint on a function whose first statement is an `if` stops on the
+#     `if`'s line, the struct parameter readable: the branch carries its statement's line.
 #
 # macOS only: lldb, dsymutil and the debug map are the Mach-O side.  An ELF link copies
 # the DWARF into the program itself.
@@ -97,4 +99,46 @@ for bp in "-f main.bn -l $LINE" "-n bn_F1_4_main1_3_add"; do
     fi
 done
 
-echo "PASS: a bnc -g program debugs under lldb (prog.dSYM, line breakpoint, parameters)"
+# At -O1, stopped by a breakpoint on walk, whose first statement is an `if`: the stop is on
+# the `if`'s line (line 12), the line of the branch it lands on, and p reads.  walk
+# recurses, so it stays out of line; Trio (24 bytes) is passed by address, so its location
+# survives -O1, where a struct passed in registers has none (the backend emits no dbg.value).
+mkdir "$TMP/src2"
+cat > "$TMP/src2/main.bn" <<'BN'
+package "main"
+
+import "pkg/std/os"
+
+type Trio struct {
+	a int
+	b int
+	c int
+}
+
+func walk(p Trio, n int) int {
+	if n > 0 { return walk(p, n - 1) + 1 }
+	return p.a + p.b + p.c
+}
+
+func main() {
+	var p Trio = Trio{a: 5, b: 6, c: 7}
+	os.Exit(walk(p, 2) - 20)
+}
+BN
+PROG2="$TMP/prog2"
+if ! "$BNC" -g -O1 -I "$IFACE" -L "$IMPL" -o "$PROG2" "$TMP/src2/main.bn" \
+        > "$TMP/bnc2.log" 2>&1; then
+    echo "FAIL: bnc -g -O1 failed" >&2
+    cat "$TMP/bnc2.log" >&2
+    exit 1
+fi
+lldb -b -o "breakpoint set -n bn_F1_4_main1_4_walk" -o run -o "frame variable p" -o kill \
+        "$PROG2" > "$TMP/run2.log" 2>&1 || true
+if ! grep -q "walk(p=.*) at main.bn:12" "$TMP/run2.log" ||
+        ! grep -q "a = 5, b = 6, c = 7" "$TMP/run2.log"; then
+    echo "FAIL: at -O1, the breakpoint on walk did not stop on its if's line with p read" >&2
+    cat "$TMP/run2.log" >&2
+    exit 1
+fi
+
+echo "PASS: a bnc -g program debugs under lldb (prog.dSYM, line breakpoint, parameters, -O1)"

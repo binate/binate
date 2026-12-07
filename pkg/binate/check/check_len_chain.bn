@@ -1,0 +1,314 @@
+package "pkg/binate/check"
+
+import "pkg/binate/ast"
+import "pkg/binate/types"
+import "pkg/stdx/slices"
+
+// A `len` operand's head type is resolved along the chain its length is read through
+// (spec decl.var.type-acyclic): parentheses, `readonly` and an alias of the batch not
+// resolved yet -- through its declaration's target, the alias left as it is -- to the
+// array whose length the length reads, whose element type is not resolved: the length
+// does not read it, and it may read what is being resolved, the constant the length is
+// part of (`type T2 = [K]uint8`, `const K = 16 + len([3]T2{})`).  The head's array
+// holds `void` in its place, and the operand, checked later, has its head's type along
+// that chain (lenChainMatches).  The by-name walk reads ahead what the chain reads alone
+// (collectLenChainReads): an alias on it, along its own chain (stepHeadAlias), kept
+// (HeadChains), so a chain of aliases whose array lengths each read the next
+// (`type A0 = [len(A1{})]int8`, ...) is resolved with no recursion -- and so does an
+// alias on a chain whose chain is not kept, on demand (resolveHeadAliasOnDemand).
+
+// lenChainType resolves the type expression te of a `len` operand's head along its
+// chain: an array type's length, its element `void`; through parentheses, `readonly` and
+// an alias of the batch not resolved yet (lenChainAlias) -- its chain kept (HeadChains),
+// resolved on demand first when it is not (resolveHeadAliasOnDemand), or else, when that
+// keeps none, its declaration's target, in its declaration's scope, each followed once
+// on the way: one reached again is a recursive alias, reported, and the head the error
+// type.  Any other type expression -- a named type, an alias resolved, an array of
+// inferred length, an instance ... -- is resolved in full.
+func lenChainType(c @Checker, te @ast.TypeExpr) @types.Type {
+	var reg @PendingAliases = c.PendingAliases
+	var saved @Scope = c.Scope
+	var followed @[]int
+	var readonlys int = 0
+	var t @types.Type = nil
+	for t == nil {
+		if te != nil && te.Kind == ast.TEXPR_PAREN {
+			te = te.Base
+			continue
+		}
+		if te != nil && te.Kind == ast.TEXPR_CONST {
+			readonlys = readonlys + 1
+			te = te.Base
+			continue
+		}
+		if te != nil && te.Kind == ast.TEXPR_ARRAY && !te.LenInferred {
+			t = lenChainArray(c, te)
+			continue
+		}
+		var i int = lenChainAlias(c, te)
+		if i >= 0 && reg.HeadChains[i] == nil && !reg.Following[i] {
+			resolveHeadAliasOnDemand(c, reg.Decls[i].Name)
+		}
+		if i < 0 {
+			t = resolveTypeExpr(c, te)
+		} else if reg.HeadChains[i] != nil {
+			t = reg.HeadChains[i]
+		} else if reg.Following[i] {
+			errRecursiveAlias(c, te.Pos, te.Name)
+			t = types.TypError()
+		} else {
+			reg.Following[i] = true
+			followed = slices.Append[int](followed, i)
+			c.Scope = aliasDeclScope(c, reg.Decls[i])
+			te = reg.Decls[i].TypeRef
+		}
+	}
+	for j := 0; j < len(followed); j++ {
+		reg.Following[followed[j]] = false
+	}
+	c.Scope = saved
+	for readonlys > 0 && !isErrType(t) {
+		t = types.MakeReadonlyType(t)
+		readonlys = readonlys - 1
+	}
+	return t
+}
+
+// resolveHeadAliasOnDemand resolves the chain of the pending alias name, which a `len`
+// operand's head chain goes on through (lenChainType), on the by-name walk
+// (stepHeadAlias), as resolvePendingAliasNamed resolves an alias: the aliases on its
+// chain first, each the same way, so that a long chain of them is resolved with no
+// recursion -- none inside a build that waits already (skipDemand).
+func resolveHeadAliasOnDemand(c @Checker, name @[]char) {
+	if skipDemand(c) { return }
+	_ = byNamePushHere(c, byNameHeadAlias, name)
+	byNameRun(c)
+}
+
+// lenChainTypeOfArg resolves the type argument a along the chain a `len` operand's head
+// chain goes on through it (lenChainType): a type spelled, or a pending alias named, along
+// its chain; any other in full (typeArgFromExpr).
+func lenChainTypeOfArg(c @Checker, a @ast.Expr) @types.Type {
+	if a != nil && a.Kind == ast.EXPR_TYPE && a.TypeRef != nil {
+		return lenChainType(c, a.TypeRef)
+	}
+	if a != nil && a.Kind == ast.EXPR_IDENT && lenChainAliasNamed(c, a.Name) >= 0 {
+		var te @ast.TypeExpr = make(ast.TypeExpr)
+		te.Kind = ast.TEXPR_NAMED
+		te.Name = a.Name
+		te.Pos = a.Pos
+		return lenChainType(c, te)
+	}
+	return typeArgFromExpr(c, a)
+}
+
+// instanceHeadChain returns the result type of the instance e (`g[A]()`'s `g[A]`) of a
+// generic function, along the chain a `len` operand's head reads it through, when that
+// needs no type argument in full -- from r, the function's result type with its type
+// parameters standing for themselves: r itself when r is an array whose length reads none
+// of them, or no type parameter at all, and the chain of the type argument r is
+// (`func id[T any]() T`); the error type when r is one, its error reported; or else nil,
+// the result then resolved for the type arguments in full.
+func instanceHeadChain(c @Checker, r @types.Type, e @ast.Expr) @types.Type {
+	if r == nil || isErrType(r) { return r }
+	var p @types.Type = types.ResolveAliasAndConst(r)
+	if p != nil && p.Kind == types.TYP_TYPE_PARAM && p.TpIndex >= 0 && p.TpIndex < len(e.Args) {
+		return lenChainTypeOfArg(c, e.Args[p.TpIndex])
+	}
+	if p != nil && p.Kind == types.TYP_ARRAY {
+		// An array's element is past the chain; its length is the instance's only when
+		// it reads no type parameter.
+		if p.ArrayLenDependent { return nil }
+		return r
+	}
+	if !mentionsTypeParam(r) { return r }
+	return nil
+}
+
+// definedInstanceChain is instanceHeadChain for the instance e of a generic function
+// defined (genericFuncNamed): its result type, as its signature has it.
+func definedInstanceChain(c @Checker, e @ast.Expr) @types.Type {
+	var g @Symbol = genericFuncNamed(c, e.X)
+	if g == nil || len(g.Type.Results) != 1 || len(e.Args) != len(g.Type.TypeParams) { return nil }
+	return instanceHeadChain(c, g.Type.Results[0], e)
+}
+
+// undefinedInstanceChain is instanceHeadChain for the instance e of the batch's generic
+// function fd not defined yet: its result type is resolved along its chain alone, in fd's
+// declaration's context, with fd's type parameters bound to themselves, as
+// definingInstanceResult resolves it for type arguments -- unless it is being already
+// (enterResultAlone), and then nil.
+func undefinedInstanceChain(c @Checker, fd @ast.Decl, e @ast.Expr) @types.Type {
+	var params @[]@types.Type
+	for i := 0; i < len(fd.TypeParams); i++ {
+		var unconstrained @types.Type
+		params = slices.Append[@types.Type](params,
+				MakeTypeParamType(fd.TypeParams[i].Name, bit_cast(*uint8, fd), i, unconstrained))
+	}
+	if !enterResultAlone(c, fd, nil, params) { return nil }
+	var saved declContext = enterPackageDecl(c, fd)
+	pushScope(c)
+	for i := 0; i < len(fd.TypeParams); i++ {
+		if !isBlank(fd.TypeParams[i].Name) {
+			defineType(c.Scope, fd.TypeParams[i].Name, params[i])
+		}
+	}
+	var r @types.Type = resolveInstanceResult(c, fd.Results[0], true)
+	popScope(c)
+	leavePackageDecl(c, saved)
+	leaveResultAlone(c)
+	return instanceHeadChain(c, r, e)
+}
+
+// lenChainArray resolves the array type expression te at the end of a `len` operand's
+// head chain (lenChainType): its length evaluated as resolveTypeExpr evaluates it, its
+// element `void`, not resolved.  An invalid length, its error reported, is the error type.
+func lenChainArray(c @Checker, te @ast.TypeExpr) @types.Type {
+	var savedIndirect int = enterByValue(c)
+	length, st := evalArrayLen(c, te.Len)
+	leaveByValue(c, savedIndirect)
+	if st == lenInvalid {
+		return types.TypError()
+	}
+	var at @types.Type = types.MakeArrayType(types.TypVoid(), length)
+	at.ArrayLenDependent = st == lenDependent
+	return at
+}
+
+// lenChainAlias returns the index of the pending alias the type expression te names,
+// when a `len` operand's head chain goes on through it (lenChainType): named plainly,
+// one lenChainAliasNamed gives; or -1.
+func lenChainAlias(c @Checker, te @ast.TypeExpr) int {
+	if te == nil || te.Kind != ast.TEXPR_NAMED || len(te.Pkg) > 0 || len(te.TypeArgs) > 0 {
+		return -1
+	}
+	return lenChainAliasNamed(c, te.Name)
+}
+
+// lenChainAliasNamed returns the index of the pending alias name, as a `len` operand's
+// head chain reads it (lenChainAlias): a type alias of the batch's own package not
+// resolved yet -- being resolved included -- where name still reaches its own binding
+// (its placeholder); or -1.
+func lenChainAliasNamed(c @Checker, name *[]readonly char) int {
+	var i int = pendingAliasIdx(c, name)
+	if i < 0 {
+		return -1
+	}
+	var reg @PendingAliases = c.PendingAliases
+	if reg.States[i] == ALIAS_DONE || reg.Decls[i].Kind != ast.DECL_TYPE ||
+			!types.CharEq(c.curPkgPath, reg.PkgPath) {
+		return -1
+	}
+	var bound @Symbol = c.Scope.Lookup(name)
+	if bound == nil || bound.Type != reg.Placeholders[i] {
+		return -1
+	}
+	return i
+}
+
+// lenChainMatches reports whether t, the type of a `len` operand checked in full, is its
+// head type h (lenChainType) along the chain the length reads: through aliases and
+// `readonly`, an array of h's length -- whose element h does not hold -- when h is one,
+// else a type identical to h.
+func lenChainMatches(t @types.Type, h @types.Type) bool {
+	var a @types.Type = types.ResolveAliasAndConst(t)
+	var b @types.Type = types.ResolveAliasAndConst(h)
+	if a != nil && b != nil && b.Kind == types.TYP_ARRAY {
+		return a.Kind == types.TYP_ARRAY && a.ArrayLen == b.ArrayLen &&
+				a.ArrayLenDependent == b.ArrayLenDependent
+	}
+	return t.Identical(h)
+}
+
+// collectLenChainReads appends to r what resolving the type expression te of a `len`
+// operand's head along its chain reads (lenChainType), as collectTypeExprReads would:
+// through parentheses and `readonly`, an array's length -- not its element type --, an
+// alias lenChainAlias follows, along its own chain (readHeadAlias), or else what
+// resolving the type reads.
+func collectLenChainReads(c @Checker, te @ast.TypeExpr, r *byNameReads) {
+	for te != nil && (te.Kind == ast.TEXPR_PAREN || te.Kind == ast.TEXPR_CONST) {
+		te = te.Base
+	}
+	if te != nil && te.Kind == ast.TEXPR_ARRAY && !te.LenInferred {
+		collectExprReads(c, te.Len, r)
+		return
+	}
+	if lenChainAlias(c, te) >= 0 {
+		r.add(te.Name, readHeadAlias)
+		return
+	}
+	collectTypeExprReads(c, te, r)
+}
+
+// pushHeadAliasFrom starts, from the running call k, the call that resolves the chain of
+// the pending alias name, read as a `len` operand's head chain reads it (readHeadAlias),
+// ahead (stepHeadAlias), and reports what follows, as pushReadFrom does: one whose chain
+// is kept, or that the chain does not follow, needs nothing; one being followed is left
+// to the read that names it, which reports it recursive, so it and the reads after it
+// stay in place.
+func pushHeadAliasFrom(c @Checker, k @byNameCall, name @[]char) int {
+	var i int = lenChainAliasNamed(c, name)
+	if i < 0 || c.PendingAliases.HeadChains[i] != nil { return byNameReadNext }
+	if c.PendingAliases.Following[i] { return byNameReadStop }
+	_ = byNameCallFrom(k, byNameHeadAlias, name)
+	return byNameReadPushed
+}
+
+// stepHeadAlias runs the call k for the chain of a pending alias, read by a `len`
+// operand's head (pushHeadAliasFrom), to its next call or its end.
+func stepHeadAlias(c @Checker, k @byNameCall) {
+	if k.pc == byNameStart {
+		if !startHeadAlias(c, k) {
+			byNameReturn(k)
+			return
+		}
+		k.pc = byNameLoopReads
+	}
+	if inBniBuild(c) {
+		if stepBniReadsAhead(c, k) { return }
+	} else if stepReadsAhead(c, k) {
+		return
+	}
+	finishHeadAlias(c, k)
+	byNameReturn(k)
+}
+
+// startHeadAlias starts the chain call k, and reports whether it does: for an alias a
+// `len` operand's head chain follows (lenChainAliasNamed), its chain not kept and not
+// being followed, not while an instance is built.  The alias is marked as being followed,
+// its declaration's scope entered, and what its chain reads found (k.reads).
+func startHeadAlias(c @Checker, k @byNameCall) bool {
+	var i int = lenChainAliasNamed(c, k.name)
+	if i < 0 || buildingInstances(c) { return false }
+	var reg @PendingAliases = c.PendingAliases
+	if reg.HeadChains[i] != nil || reg.Following[i] { return false }
+	k.alias = i
+	k.reg = reg
+	k.scope = c.Scope
+	reg.Following[i] = true
+	c.Scope = aliasDeclScope(c, reg.Decls[i])
+	collectLenChainReads(c, reg.Decls[i].TypeRef, &k.reads)
+	return true
+}
+
+// finishHeadAlias resolves the chain of the alias of the call k, what it reads resolved
+// (lenChainType), and keeps it (HeadChains) -- as resolveResultAlone keeps a result type:
+// not one that waits for a layout not built yet, whose annotations are cleared, nor one
+// that read a placeholder, nor one made while an instance is built or for an instance's
+// identity -- and leaves the alias's scope.
+func finishHeadAlias(c @Checker, k @byNameCall) {
+	var reg @PendingAliases = k.reg
+	var te @ast.TypeExpr = reg.Decls[k.alias].TypeRef
+	var m placeholderMark = markPlaceholders(c)
+	var t @types.Type = lenChainType(c, te)
+	var waits bool = resolutionWaits(c)
+	if waits {
+		ast.ClearTypeExprAnnotations(te)
+	}
+	reg.Following[k.alias] = false
+	c.Scope = k.scope
+	if t != nil && !waits && !placeholderSince(c, m) && !buildingInstances(c) &&
+			!c.Generics.Speculative && !c.Generics.DerivingInstanceSig {
+		reg.HeadChains[k.alias] = t
+	}
+}

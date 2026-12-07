@@ -15,65 +15,20 @@ import "pkg/stdx/slices"
 // bound receiver + user args to the underlying method.  The call-site lowering
 // (genMethodValue) and helpers live in gen_method_value.bn.
 
-// synthMethodValueWrapper hand-builds the wrapper Func.  Its
-// params are [receiver, user_args...]; body is a single block
-// that calls the underlying method with all params and returns
-// the result.  Marked IsClosure so the closure machinery
-// emits the per-shape shim in each backend.
+// synthMethodValueWrapper hand-builds the wrapper Func of a method value of the method
+// methodQName, m, whose receiver is captured as recvTyp.  Its params are [receiver,
+// user_args...]; its body is a single block that calls the underlying method with all
+// params and returns the result.  Marked IsClosure so the closure machinery emits the
+// per-shape shim in each backend.
 func synthMethodValueWrapper(gc @GenCtx, wrapperName @[]char, methodQName *[]readonly char,
 		recvTyp @types.Type, m @types.Method) {
-	var noResults @[]@types.Type
-	var emptyParams @[]@ir.Param
-	var f @ir.Func = ir.NewFunc(gc.PkgPath, wrapperName, emptyParams, noResults)
-	f.Line = 0 // synthetic
-	f.Mod = gc.Mod // so the forward pre-check pad can register a param's struct dtor
-
-	// Receiver param + each user param.
-	var params @[]@ir.Param
-	var recvParam @ir.Param = irbuild.NewParam(f, "recv", recvTyp)
-	params = slices.Append[@ir.Param](params, recvParam)
-	for i := 1; i < len(m.FuncType.Params); i++ {
-		var up @ir.Param = irbuild.NewParam(f, m.FuncType.Params[i].Name, m.FuncType.Params[i].Type)
-		params = slices.Append[@ir.Param](params, up)
-	}
-	f.Params = params
-	f.Results = m.FuncType.Results
-	if len(m.FuncType.Results) > 1 {
-		f.MultiReturnType = irutil.MakeMultiReturnStructType(m.FuncType.Results)
-	}
-	f.IsClosure = true
-	f.NumCaptureParams = 1
-	f.ClosureStruct = buildMethodValueClosureStruct(gc.PkgPath, wrapperName, recvTyp)
-	// The wrapper is named from the method (its package and receiver), so every
-	// module that takes the method's value defines the same symbol — the method's
-	// own package and each importer alike; the definitions are equivalent, so the
-	// linker keeps one (a strong definition in each would be a duplicate symbol).
-	f.IsLinkOnce = true
-
-	// Body: a single entry block with the forward call.  Mirror
-	// genFunc's param-handling: alloca + store each param into a
-	// slot so the VM's reg machinery (which expects param values
-	// to land in regs[paramID] after the entry-block stores) sees
-	// the same shape it sees for normal user-written functions.
-	// Then load each slot to produce the arg Instrs for the
-	// underlying call.
+	var f @ir.Func = newMethodValueWrapper(gc, wrapperName, recvTyp, m.FuncType.Params, 1,
+			m.FuncType.Results)
+	var params @[]@ir.Param = f.Params
 	var entry @ir.Block = ir.AddBlock(f, "entry")
-	var paramSlots @[]@ir.Instr = make_slice(@ir.Instr, len(params))
-	for i := 0; i < len(params); i++ {
-		var slot @ir.Instr = irbuild.EmitAlloc(entry, params[i].Typ)
-		slot.ParamIndex = i + 1
-		// The incoming receiver/param value: a by-ID OP_PARAM placeholder whose
-		// store into its slot memcpy's from the `ptr byval(<T>)` pointer for a
-		// byval-aggregate param (e.g. a > 16-byte sret value receiver captured by
-		// value) — newParamRef sets that flag off the param type.
-		var pr @ir.Instr = irbuild.NewParamRef(f, params[i])
-		irbuild.EmitStore(entry, slot, pr)
-		paramSlots[i] = slot
-	}
-	var args @[]@ir.Instr = make_slice(@ir.Instr, len(params))
-	for i := 0; i < len(params); i++ {
-		args[i] = irbuild.EmitLoad(entry, paramSlots[i], params[i].Typ)
-	}
+	var paramSlots @[]@ir.Instr
+	var args @[]@ir.Instr
+	paramSlots, args = loadWrapperParams(f, entry)
 	// The method's declared receiver, seen through its outer alias / readonly.
 	var methodRecvTyp @types.Type = ir.StripConstForIR(m.FuncType.Params[0].Type)
 	// A VALUE-struct receiver with managed fields is CONSUMED by the method (the
@@ -120,50 +75,119 @@ func synthMethodValueWrapper(gc @GenCtx, wrapperName @[]char, methodQName *[]rea
 	// vm.SP the push will use).  VM-only: the compiled backends no-op OP_STACK_CHECK.
 	irbuild.EmitStackCheck(entry, methodQName)
 	attachMethodValueForwardPad(f, entry, params, paramSlots, recvCopySlot, recvTyp)
-	if len(m.FuncType.Results) == 0 {
-		// Void return.
-		var voidArgs @[]@ir.Instr
-		irbuild.EmitCall(entry, methodQName, args, types.TypVoid())
-		attachEmptyFaultPad(f, entry)
-		irbuild.EmitReturn(entry, voidArgs)
-	} else if len(m.FuncType.Results) == 1 {
-		var callResult @ir.Instr = irbuild.EmitCall(entry, methodQName, args, m.FuncType.Results[0])
-		attachEmptyFaultPad(f, entry)
-		var retVals @[]@ir.Instr = make_slice(@ir.Instr, 1)
-		retVals[0] = callResult
-		irbuild.EmitReturn(entry, retVals)
-	} else {
-		// Multi-return forward: extract each result field from the
-		// packed call-result tuple and re-return them as N separate
-		// values through EmitReturnTyped — mirroring gen_return.bn's
-		// `return f(...)` path (genReturnStmt).  Handing EmitReturn a
-		// SINGLE packed-struct arg instead would misroute the native
-		// backends' OP_RETURN to the single-aggregate handler, which
-		// getOperand's the tuple as a POINTER; but a multi-return call
-		// result keeps its bytes DIRECTLY in the spill slot (see
-		// common.SpillHoldsAggregatePointer), so that handler
-		// dereferences the first field's value as an address → SIGSEGV.
-		// The extracted N-value shape routes to emitMultiReturnPack /
-		// the ≤64-byte tuple packers instead, which read each field at
-		// its spill offset.
-		var callResult @ir.Instr = irbuild.EmitCall(entry, methodQName, args, f.MultiReturnType)
-		attachEmptyFaultPad(f, entry)
-		var retVals @[]@ir.Instr = make_slice(@ir.Instr, len(m.FuncType.Results))
-		for i := 0; i < len(m.FuncType.Results); i++ {
-			var fldTyp @types.Type = m.FuncType.Results[i]
-			if callResult.Typ != nil && i < len(callResult.Typ.Fields) {
-				fldTyp = callResult.Typ.Fields[i].Type
-			}
-			retVals[i] = irbuild.EmitExtract(entry, callResult, i, fldTyp)
-		}
-		irbuild.EmitReturnTyped(entry, retVals, f.MultiReturnType)
-	}
+	var callResult @ir.Instr = irbuild.EmitCall(entry, methodQName, args, forwardResultType(f))
+	attachEmptyFaultPad(f, entry)
+	returnForwarded(f, entry, callResult)
 
 	noteOwnedParams(f, 1)
 	// Register the FuncSig so any cross-package call-site
 	// lookups resolve the synthetic name.
 	registerMethodValueWrapperSig(gc, f)
 	gc.Mod.AddFunc(f)
+}
+
+// newMethodValueWrapper returns a method-value wrapper Func named wrapperName: its
+// params are the receiver, captured as recvTyp, then ps from index first on, its results
+// results, and it is marked a closure whose one capture is the receiver (its closure
+// struct {receiver}, buildMethodValueClosureStruct).
+func newMethodValueWrapper(gc @GenCtx, wrapperName @[]char, recvTyp @types.Type, ps @[]@types.Param,
+		first int, results @[]@types.Type) @ir.Func {
+	var noResults @[]@types.Type
+	var emptyParams @[]@ir.Param
+	var f @ir.Func = ir.NewFunc(gc.PkgPath, wrapperName, emptyParams, noResults)
+	f.Line = 0 // synthetic
+	f.Mod = gc.Mod // so the forward pre-check pad can register a param's struct dtor
+
+	// Receiver param + each user param.
+	var params @[]@ir.Param
+	var recvParam @ir.Param = irbuild.NewParam(f, "recv", recvTyp)
+	params = slices.Append[@ir.Param](params, recvParam)
+	for i := first; i < len(ps); i++ {
+		var up @ir.Param = irbuild.NewParam(f, ps[i].Name, ps[i].Type)
+		params = slices.Append[@ir.Param](params, up)
+	}
+	f.Params = params
+	f.Results = results
+	if len(results) > 1 {
+		f.MultiReturnType = irutil.MakeMultiReturnStructType(results)
+	}
+	f.IsClosure = true
+	f.NumCaptureParams = 1
+	f.ClosureStruct = buildMethodValueClosureStruct(gc.PkgPath, wrapperName, recvTyp)
+	// The wrapper is named from the method (its package and receiver), so every
+	// module that takes the method's value defines the same symbol — the method's
+	// own package and each importer alike; the definitions are equivalent, so the
+	// linker keeps one (a strong definition in each would be a duplicate symbol).
+	f.IsLinkOnce = true
+	return f
+}
+
+// loadWrapperParams gives each param of the wrapper f a slot in its entry block, and
+// returns the slots and each param loaded from its slot -- the forward call's arguments.
+// It mirrors genFunc's param handling: alloca + store each param into a slot, so the
+// VM's reg machinery (which expects param values to land in regs[paramID] after the
+// entry-block stores) sees the same shape it sees for user-written functions.
+func loadWrapperParams(f @ir.Func, entry @ir.Block) (@[]@ir.Instr, @[]@ir.Instr) {
+	var params @[]@ir.Param = f.Params
+	var paramSlots @[]@ir.Instr = make_slice(@ir.Instr, len(params))
+	for i := 0; i < len(params); i++ {
+		var slot @ir.Instr = irbuild.EmitAlloc(entry, params[i].Typ)
+		slot.ParamIndex = i + 1
+		// The incoming receiver/param value: a by-ID OP_PARAM placeholder whose
+		// store into its slot memcpy's from the `ptr byval(<T>)` pointer for a
+		// byval-aggregate param (e.g. a > 16-byte sret value receiver captured by
+		// value) — newParamRef sets that flag off the param type.
+		var pr @ir.Instr = irbuild.NewParamRef(f, params[i])
+		irbuild.EmitStore(entry, slot, pr)
+		paramSlots[i] = slot
+	}
+	var args @[]@ir.Instr = make_slice(@ir.Instr, len(params))
+	for i := 0; i < len(params); i++ {
+		args[i] = irbuild.EmitLoad(entry, paramSlots[i], params[i].Typ)
+	}
+	return paramSlots, args
+}
+
+// forwardResultType returns the type of the wrapper f's forward call: void for no
+// result, the result for one, the multi-return tuple for more.
+func forwardResultType(f @ir.Func) @types.Type {
+	if len(f.Results) == 0 { return types.TypVoid() }
+	if len(f.Results) == 1 { return f.Results[0] }
+	return f.MultiReturnType
+}
+
+// returnForwarded ends the wrapper f's entry block, returning callResult, the result of
+// its forward call.  A multi-return forward extracts each result field from the packed
+// call-result tuple and re-returns them as N separate values through EmitReturnTyped —
+// mirroring gen_return.bn's `return f(...)` path (genReturnStmt).  Handing EmitReturn a
+// SINGLE packed-struct arg instead would misroute the native backends' OP_RETURN to the
+// single-aggregate handler, which getOperand's the tuple as a POINTER; but a multi-return
+// call result keeps its bytes DIRECTLY in the spill slot (see
+// common.SpillHoldsAggregatePointer), so that handler dereferences the first field's
+// value as an address → SIGSEGV.  The extracted N-value shape routes to
+// emitMultiReturnPack / the ≤64-byte tuple packers instead, which read each field at its
+// spill offset.
+func returnForwarded(f @ir.Func, entry @ir.Block, callResult @ir.Instr) {
+	if len(f.Results) == 0 {
+		var voidArgs @[]@ir.Instr
+		irbuild.EmitReturn(entry, voidArgs)
+		return
+	}
+	if len(f.Results) == 1 {
+		var retVals @[]@ir.Instr = make_slice(@ir.Instr, 1)
+		retVals[0] = callResult
+		irbuild.EmitReturn(entry, retVals)
+		return
+	}
+	var retVals @[]@ir.Instr = make_slice(@ir.Instr, len(f.Results))
+	for i := 0; i < len(f.Results); i++ {
+		var fldTyp @types.Type = f.Results[i]
+		if callResult.Typ != nil && i < len(callResult.Typ.Fields) {
+			fldTyp = callResult.Typ.Fields[i].Type
+		}
+		retVals[i] = irbuild.EmitExtract(entry, callResult, i, fldTyp)
+	}
+	irbuild.EmitReturnTyped(entry, retVals, f.MultiReturnType)
 }
 
 // registerMethodValueWrapperSig adds a FuncSig entry to

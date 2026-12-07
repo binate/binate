@@ -1,0 +1,110 @@
+package "pkg/binate/irgen"
+
+import "pkg/binate/irbuild"
+
+import "pkg/binate/irutil"
+
+import "pkg/binate/ir"
+
+import "pkg/binate/ast"
+import "pkg/binate/buf"
+import "pkg/binate/types"
+import "pkg/binate/types/abi"
+import "pkg/stdx/slices"
+
+// IR generation for method values of interface values, `i.M` (func.method-value): the
+// closure captures the interface value -- loaded from a pointer to one, as an interface
+// method call loads it -- and its wrapper dispatches M through the captured value's
+// vtable.  The wrapper is a method-value wrapper (newMethodValueWrapper) whose forward
+// call is that dispatch, one per (interface, method, captured form), so the closure
+// machinery, the frame record and every backend's closure shim serve it unchanged.
+
+// isIfaceMethodValueSelector reports whether the selector e is a method value of an
+// interface value: the checker typed it as a function value, and its base is an
+// interface value, or a pointer to one, whose interface has the method
+// (ifaceCallMethodType).
+func isIfaceMethodValueSelector(ctx @GenContext, e @ast.Expr) bool {
+	if e == nil || e.FieldSel || e.ResolvedTypeID == 0 || e.X == nil { return false }
+	var t @types.Type = types.StripWrappers(ctx.Checker.ExprType(e.ResolvedTypeID))
+	if t == nil || t.Kind != types.TYP_FUNC_VALUE && t.Kind != types.TYP_MANAGED_FUNC_VALUE {
+		return false
+	}
+	return ifaceCallMethodType(ctx, e) != nil
+}
+
+// genIfaceMethodValue lowers the method value e, `i.M`, of an interface value
+// (isIfaceMethodValueSelector) to the function value calling M's wrapper with the
+// interface value i holds when e is evaluated.  A managed interface value is captured by a
+// reference of the frame record's own (methodValueClosure), so the method value keeps
+// what it dispatches to alive; a raw one is borrowed, as a `*T` receiver is.
+func genIfaceMethodValue(ctx @GenContext, b @ir.Block, e @ast.Expr) @ir.Instr {
+	// The checker rejects a method that uses `Self` (iface.self.object-safety), so the
+	// signature maps to IR-gen's types as an interface call's does.
+	var resultTypes @[]@types.Type
+	var paramTypes @[]@types.Type
+	var isVariadic bool
+	resultTypes, paramTypes, isVariadic = ifaceCallSignature(ctx, e)
+	var sig @types.Type = irTypeFromChecker(ctx.Gc, ifaceCallMethodType(ctx, e))
+	if sig == nil || len(sig.Params) != len(paramTypes) || types.FuncIsVariadic(sig) != isVariadic {
+		panic(buf.Concat("internal error: interface method value has no IR-gen signature: ", e.Name))
+	}
+	var iv @ir.Instr = genExpr(ctx, b, e.X)
+	b = ctx.CurBlock
+	if iv != nil && iv.Typ != nil &&
+			(iv.Typ.Kind == types.TYP_POINTER || iv.Typ.Kind == types.TYP_MANAGED_PTR) &&
+			isIfaceValueKind(types.StripWrappers(iv.Typ.Elem)) {
+		iv = irbuild.EmitLoad(b, iv, iv.Typ.Elem)
+	}
+	var ivTyp @types.Type = nil
+	if iv != nil { ivTyp = types.StripWrappers(iv.Typ) }
+	if ivTyp == nil || ivTyp.Elem == nil || !isIfaceValueKind(ivTyp) {
+		panic("internal error: IR-gen has no interface type for an interface method value (compiler bug)")
+	}
+	var idx int = findInterfaceMethod(ctx.Gc.Mod, ivTyp.Elem.Pkg, ivTyp.Elem.Name, e.Name)
+	if idx < 0 {
+		panic(buf.Concat("internal error: IR-gen has no interface method for the method value ", e.Name))
+	}
+	var methodQName @[]char = buildMethodQualName(ivTyp.Elem.Pkg, ivTyp.Elem.Name, e.Name)
+	var wrapperName @[]char = methodValueWrapperName(methodQName, ivTyp)
+	var have bool = false
+	for i := 0; i < len(ctx.Gc.Mod.MethodValueWrappers); i++ {
+		if irutil.Streq(ctx.Gc.Mod.MethodValueWrappers[i], wrapperName) { have = true }
+	}
+	if !have {
+		synthIfaceMethodValueWrapper(ctx.Gc, wrapperName, ivTyp, sig, idx, resultTypes)
+		ctx.Gc.Mod.MethodValueWrappers = slices.Append[@[]char](ctx.Gc.Mod.MethodValueWrappers,
+				wrapperName)
+	}
+	return methodValueClosure(ctx, b, e, wrapperName, ivTyp, iv,
+			types.MakeFuncValueType(sig.Params, sig.Results))
+}
+
+// synthIfaceMethodValueWrapper hand-builds the wrapper of a method value of the interface
+// method in vtable slot idx, whose signature is sig (results resultTypes), for an
+// interface value captured as recvTyp: its params are [receiver, user_args...], and its
+// body dispatches the method through the receiver and returns the result.  The receiver
+// is borrowed by the dispatch, as an interface call's is; the user args are forwarded by
+// move, as a method-value wrapper forwards them, so the dispatch's stack pre-check
+// releases them on a fault (attachMethodValueForwardPad).
+func synthIfaceMethodValueWrapper(gc @GenCtx, wrapperName @[]char, recvTyp @types.Type,
+		sig @types.Type, idx int, resultTypes @[]@types.Type) {
+	var f @ir.Func = newMethodValueWrapper(gc, wrapperName, recvTyp, sig.Params, 0, sig.Results)
+	var entry @ir.Block = ir.AddBlock(f, "entry")
+	var paramSlots @[]@ir.Instr
+	var args @[]@ir.Instr
+	paramSlots, args = loadWrapperParams(f, entry)
+	irbuild.EmitStackCheckIM(entry, args[0], idx)
+	var noRecvCopy @ir.Instr = nil
+	attachMethodValueForwardPad(f, entry, f.Params, paramSlots, noRecvCopy, recvTyp)
+	var userArgs @[]@ir.Instr = make_slice(@ir.Instr, len(args) - 1)
+	for i := 1; i < len(args); i++ { userArgs[i - 1] = args[i] }
+	var callResult @ir.Instr = irbuild.EmitCallIfaceMethod(entry, args[0], userArgs, idx,
+			forwardResultType(f))
+	// The cross-mode aggregate retbuf size comes from the full result list, as an
+	// interface call's does (genInterfaceMethodCall).
+	callResult.RetbufSize = abi.AggregateReturnSize(resultTypes)
+	attachEmptyFaultPad(f, entry)
+	returnForwarded(f, entry, callResult)
+	registerMethodValueWrapperSig(gc, f)
+	gc.Mod.AddFunc(f)
+}

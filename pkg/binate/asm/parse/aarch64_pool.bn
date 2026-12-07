@@ -20,6 +20,13 @@ import "pkg/std/strings"
 // arithmetic (`f+4`) or a difference written out gets an entry of its own each time, as
 // clang's do.  Sharing crosses Mach-O atoms as clang's does: an entry is a temporary, which
 // a load reaches in place whatever its atom on AArch64 (asm.Assembler.DisplacementFixed).
+// On AArch64 a label difference not fixed at the load (fixedDistance) -- a location minus
+// another, plus a number -- is evaluated where its entry is emitted, as clang evaluates an
+// entry: a forward one across Mach-O atoms has both its labels behind it there unless the
+// pool comes first (`.ltorg`), and folds to a number when no fragment boundary lies between
+// them; one still not fixed is a difference in data (emitDataDifference), a SUBTRACTOR pair
+// on Mach-O and a PC-relative relocation on ELF.  A `.` in it is the load's location, and
+// an error found there is the load's.
 
 // poolKeyNumber is the sharing key of a number entry (shared by value).
 var poolKeyNumber *[]readonly char = "#"
@@ -37,14 +44,20 @@ func parseA64PoolLoad(p @Parser, l Lexer, tok Token, spec uint32, rt int,
 	var key @[]char = poolNameKey(l, tok)
 	var constKey @[]char = poolConstKey(p, key)
 	var r ExprResult
+	var folds int = p.AcrossFolds
 	p.InPoolOperand = true
-	l, tok, r = parseSymExpr(p, l, tok)
+	l, tok, r = parseLevel(p, l, tok, 0)
+	r = acrossAtomsResult(p, folds, r)
 	p.InPoolOperand = false
 	if !r.Ok {
 		setErr(p, exprErr(r, "invalid literal-pool value"))
 		return l, tok
 	}
 	if !a64AtEOL(p, tok) { return l, tok }
+	if hasNeg(r) {
+		poolDifferenceLoad(p, spec, rt, isX, r)
+		return l, tok
+	}
 	if r.Dot {
 		r.Sym = dotLabel(p)
 		if p.Asm.HasError { return l, tok }
@@ -72,9 +85,26 @@ func parseA64PoolLoad(p @Parser, l Lexer, tok Token, spec uint32, rt int,
 			key = buf.CopyStr(r.Sym) // a numeric label's instance
 		}
 	}
-	var label @[]char = poolEntry(p, isX, r.Sym, r.Val, key)
+	var label @[]char = poolEntry(p, isX, r.Sym, "", r.Val, key)
 	isa.LdStLiteral(p.Asm, spec, rt, label, 0)
 	return l, tok
+}
+
+// poolDifferenceLoad emits the literal load, for transfer spec and register rt, of r, a
+// difference not fixed at the load (which no constant holds): an entry of its own holding
+// the difference, evaluated where the pool is emitted (emitPoolDifference).  A `.` on
+// either side is the load's location, a label made here.
+func poolDifferenceLoad(p @Parser, spec uint32, rt int, isX bool, r ExprResult) {
+	var sym @[]char = r.Sym
+	var neg @[]char = r.Neg
+	if r.Dot || r.NegDot {
+		var dot @[]char = dotLabel(p)
+		if p.Asm.HasError { return }
+		if r.Dot { sym = dot }
+		if r.NegDot { neg = dot }
+	}
+	var label @[]char = poolEntry(p, isX, sym, neg, r.Val, "")
+	isa.LdStLiteral(p.Asm, spec, rt, label, 0)
 }
 
 // poolNameKey returns the name the operand (tok its first token, l just after it) is — a
@@ -133,16 +163,20 @@ func movzShift(v int64, isX bool) int {
 }
 
 // poolEntry returns the label of the entry holding sym + val (a number when sym is
-// empty) in 8 (isX) or 4 bytes in the current section's pool, sharing one with key (see
-// the file comment; "" shares none), or adding a pending one.
-func poolEntry(p @Parser, isX bool, sym *[]readonly char, val int64, key *[]readonly char) @[]char {
+// empty), or sym - neg + val for a non-empty neg, in 8 (isX) or 4 bytes in the current
+// section's pool, sharing one with key (see the file comment; "" shares none), or adding
+// a pending one.
+func poolEntry(p @Parser, isX bool, sym *[]readonly char, neg *[]readonly char, val int64,
+		key *[]readonly char) @[]char {
 	var size int = 4
 	if isX { size = 8 }
 	var si int = p.Asm.Current
 	var here int64 = p.Asm.Sections[si].Len
 	for i := p.NumPool - 1; i >= 0 && len(key) > 0; i-- {
 		if p.PoolSecs[i] != si || p.PoolSizes[i] != size || !charsEqual(p.PoolKeys[i], key) { continue }
-		if p.PoolVals[i] != val || !charsEqual(p.PoolSyms[i], sym) { continue }
+		if p.PoolVals[i] != val || !charsEqual(p.PoolSyms[i], sym) || !charsEqual(p.PoolNegs[i], neg) {
+			continue
+		}
 		// The newest matching entry: pending, or — on AArch64 — emitted within the load's
 		// reach behind it (an LDR (literal) reaches 1 MB back); otherwise a new entry, nearer.
 		if p.PoolOffs[i] < 0 { return p.PoolLabels[i] }
@@ -156,8 +190,10 @@ func poolEntry(p @Parser, isX bool, sym *[]readonly char, val int64, key *[]read
 	p.PoolSizes[n] = size
 	p.PoolVals[n] = val
 	p.PoolSyms[n] = buf.CopyStr(sym)
+	p.PoolNegs[n] = buf.CopyStr(neg)
 	p.PoolKeys[n] = buf.CopyStr(key)
 	p.PoolOffs[n] = -1
+	p.PoolLines[n] = p.LineNum
 	p.NumPool = n + 1
 	return p.PoolLabels[n]
 }
@@ -171,31 +207,38 @@ func growPool(p @Parser) {
 	var sizes @[]int = make_slice(int, n)
 	var vals @[]int64 = make_slice(int64, n)
 	var syms @[]@[]char = make_slice(@[]char, n)
+	var negs @[]@[]char = make_slice(@[]char, n)
 	var keys @[]@[]char = make_slice(@[]char, n)
 	var offs @[]int64 = make_slice(int64, n)
+	var lines @[]int = make_slice(int, n)
 	for i := 0; i < p.NumPool; i++ {
 		secs[i] = p.PoolSecs[i]
 		labels[i] = p.PoolLabels[i]
 		sizes[i] = p.PoolSizes[i]
 		vals[i] = p.PoolVals[i]
 		syms[i] = p.PoolSyms[i]
+		negs[i] = p.PoolNegs[i]
 		keys[i] = p.PoolKeys[i]
 		offs[i] = p.PoolOffs[i]
+		lines[i] = p.PoolLines[i]
 	}
 	p.PoolSecs = secs
 	p.PoolLabels = labels
 	p.PoolSizes = sizes
 	p.PoolVals = vals
 	p.PoolSyms = syms
+	p.PoolNegs = negs
 	p.PoolKeys = keys
 	p.PoolOffs = offs
+	p.PoolLines = lines
 }
 
 // flushPool emits section si's pending literal-pool entries at its end, in the order they
-// were added, each aligned to its size with zero bytes: a number's bytes, or a zero word
-// with an absolute fixup to its symbol plus the number (the pointer-sized generic kind, or
-// aarch64's FIX_ABS32 for a 4-byte entry there).  The pool, its alignment padding included,
-// is a data region (REGION_DATA), as clang marks one.  The current section is kept.
+// were added, each aligned to its size with zero bytes: a number's bytes, a zero word with
+// an absolute fixup to its symbol plus the number (the pointer-sized generic kind, or
+// aarch64's FIX_ABS32 for a 4-byte entry there), or a difference (emitPoolDifference).  The
+// pool, its alignment padding included, is a data region (REGION_DATA), as clang marks one.
+// The current section is kept.
 func flushPool(p @Parser, si int) {
 	var a @asm.Assembler = p.Asm
 	var cur int = a.Current
@@ -222,7 +265,9 @@ func flushPool(p @Parser, si int) {
 		a.Align(size)
 		a.DefineLabel(p.PoolLabels[i])
 		p.PoolOffs[i] = a.Sections[si].Len
-		if len(p.PoolSyms[i]) > 0 {
+		if len(p.PoolNegs[i]) > 0 {
+			emitPoolDifference(p, i)
+		} else if len(p.PoolSyms[i]) > 0 {
 			var kind int = 0
 			if size != a.WordSize && p.Arch == ARCH_AARCH64 { kind = isa.FIX_ABS32 }
 			a.AddFixup(p.PoolSyms[i], kind, p.PoolVals[i], size)
@@ -238,6 +283,41 @@ func flushPool(p @Parser, si int) {
 		a.ClearMarkMention()
 	}
 	if switched && cur >= 0 { a.SetSection(a.Sections[cur].Name, -1) }
+}
+
+// emitPoolDifference emits literal-pool entry i, a difference not fixed at its load, as
+// clang evaluates it where the pool is emitted: a number when the distance between its
+// locations is fixed by then (differenceOf), else a difference in data of the entry's
+// size (emitDataDifference).  An error it finds is reported at the load's line, as
+// clang's.
+func emitPoolDifference(p @Parser, i int) {
+	var line int = p.LineNum
+	p.LineNum = p.PoolLines[i]
+	emitPoolDifferenceAt(p, i)
+	p.LineNum = line
+}
+
+// emitPoolDifferenceAt is emitPoolDifference's evaluation and emission of entry i.
+func emitPoolDifferenceAt(p @Parser, i int) {
+	var size int = p.PoolSizes[i]
+	var x ExprResult = exprOk(p.PoolVals[i])
+	x.Sym = p.PoolSyms[i]
+	var y ExprResult = exprOk(0)
+	y.Sym = p.PoolNegs[i]
+	var r ExprResult = differenceOf(p, x, y)
+	if !r.Ok {
+		setErr(p, exprErr(r, "invalid literal-pool value"))
+		return
+	}
+	if hasNeg(r) {
+		emitDataDifference(p, r, size)
+		return
+	}
+	if !dataValueOk(r.Val, size) {
+		setErr(p, "the literal-pool value does not fit a W register")
+		return
+	}
+	emitDataNumber(p, r.Val, size)
 }
 
 // flushAllPools emits every section's pending literal-pool entries at its end, the sections in
@@ -256,7 +336,9 @@ func flushAllPools(p @Parser) {
 // emitted one is a fixup, which usedAsSymbol sees).
 func poolNamesSymbol(p @Parser, name *[]readonly char) bool {
 	for i := 0; i < p.NumPool; i++ {
-		if p.PoolOffs[i] < 0 && charsEqual(p.PoolSyms[i], name) { return true }
+		if p.PoolOffs[i] < 0 && (charsEqual(p.PoolSyms[i], name) || charsEqual(p.PoolNegs[i], name)) {
+			return true
+		}
 	}
 	return false
 }

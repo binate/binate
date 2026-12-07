@@ -1,11 +1,12 @@
 package "pkg/binate/iropt"
 
 import "pkg/binate/ir"
-import "pkg/binate/irbuild"
 import "pkg/std/containers/vec"
 
 import "pkg/binate/iropcode"
 import "pkg/binate/types"
+import "pkg/std/cmp"
+import "pkg/std/containers/table"
 
 // Loop bounds-check elimination — remove OP_BOUNDS_CHECK(P, len) for an
 // induction-variable access in a counted loop.  It relies on mem2reg making the
@@ -25,26 +26,103 @@ import "pkg/binate/types"
 //     the unsigned value it compares against.
 // Every case not matched is KEPT (still faults when the program should).
 
-// bceLoopFunc removes the eliminable induction-variable bounds checks in f.
+// bceCtx is one function's state for loop BCE, made once so that a check is decided
+// without a scan of the function: the index of each block (by address,
+// blockIndexTable) and of each instruction's block (by id -- an instruction's id is
+// unique in its function -- the first block that lists it, -1 for none), and the
+// blocks of each loop a check asks about (by header, ascending; empty until asked),
+// marked in mark with the header's index plus one (loopBodyMarked): each loop is
+// walked once, the first time a check asks about it.  Loop BCE only removes checks,
+// so none of it goes stale while the pass runs.
+type bceCtx struct {
+	f       @ir.Func
+	d       @DomInfo
+	at      @table.Table[int, int, ir.AddrHasher, cmp.Default[int]]
+	blockOf @[]int
+	bodies  @[]@[]int
+	mark    @[]int
+}
+
+// newBceCtx makes f's bceCtx.
+func newBceCtx(f @ir.Func) @bceCtx {
+	var c @bceCtx = make(bceCtx)
+	c.f = f
+	c.d = ComputeDom(f)
+	c.at = blockIndexTable(f.Blocks)
+	c.blockOf = make_slice(int, f.NextID)
+	for id := 0; id < len(c.blockOf); id++ { c.blockOf[id] = -1 }
+	for bi := 0; bi < len(f.Blocks); bi++ {
+		var blk @ir.Block = f.Blocks[bi]
+		for ii := 0; ii < len(blk.Instrs); ii++ {
+			var id int = blk.Instrs[ii].ID
+			if id >= 0 && id < f.NextID && c.blockOf[id] < 0 { c.blockOf[id] = bi }
+		}
+	}
+	c.bodies = make_slice(@[]int, len(f.Blocks))
+	c.mark = make_slice(int, len(f.Blocks))
+	return c
+}
+
+// instrBlock returns the index of the block holding instr, or -1.
+func (c @bceCtx) instrBlock(instr @ir.Instr) int {
+	if instr.ID < 0 || instr.ID >= len(c.blockOf) { return -1 }
+	return c.blockOf[instr.ID]
+}
+
+// inLoop reports whether block b is in the natural loop of header h.
+func (c @bceCtx) inLoop(h int, b int) bool {
+	if len(c.bodies[h]) == 0 { c.bodies[h] = loopBodyMarked(c.d, h, c.mark, h + 1) }
+	var body @[]int = c.bodies[h]
+	var lo int = 0
+	var hi int = len(body)
+	for lo < hi {
+		var mid int = lo + (hi - lo) / 2
+		if body[mid] < b {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo < len(body) && body[lo] == b
+}
+
+// bceLoopFunc removes the eliminable induction-variable bounds checks in f.  It makes
+// f's bceCtx only when some check indexes by a two-entry phi, the only kind it can
+// remove.
 func bceLoopFunc(f @ir.Func) {
-	if len(f.Blocks) == 0 {
+	if len(f.Blocks) == 0 || !hasLoopCheckCandidate(f) {
 		return
 	}
-	var d @DomInfo = ComputeDom(f)
+	var c @bceCtx = newBceCtx(f)
 	for bi := 0; bi < len(f.Blocks); bi++ {
-		bceLoopBlock(f, d, bi)
+		bceLoopBlock(c, bi)
 	}
+}
+
+// hasLoopCheckCandidate reports whether some bounds check in f's blocks indexes by a
+// two-entry phi (loopBCEEliminable's first test).
+func hasLoopCheckCandidate(f @ir.Func) bool {
+	for bi := 0; bi < len(f.Blocks); bi++ {
+		var blk @ir.Block = f.Blocks[bi]
+		for ii := 0; ii < len(blk.Instrs); ii++ {
+			var instr @ir.Instr = blk.Instrs[ii]
+			if instr.Op != iropcode.OP_BOUNDS_CHECK || len(instr.Args) < 2 { continue }
+			var idx @ir.Instr = instr.Args[0]
+			if idx != nil && idx.Op == iropcode.OP_PHI && len(idx.Phis) == 2 { return true }
+		}
+	}
+	return false
 }
 
 // bceLoopBlock drops the eliminable OP_BOUNDS_CHECKs from one block (the
 // bceBlock rebuild pattern: only reassign blk.Instrs when something is
 // removable; dropped checks stay owned by InstrsVec).
-func bceLoopBlock(f @ir.Func, d @DomInfo, bi int) {
-	var blk @ir.Block = f.Blocks[bi]
+func bceLoopBlock(c @bceCtx, bi int) {
+	var blk @ir.Block = c.f.Blocks[bi]
 	var anyRemovable bool = false
 	for ii := 0; ii < len(blk.Instrs); ii++ {
 		var instr @ir.Instr = blk.Instrs[ii]
-		if instr.Op == iropcode.OP_BOUNDS_CHECK && loopBCEEliminable(f, d, bi, instr) {
+		if instr.Op == iropcode.OP_BOUNDS_CHECK && loopBCEEliminable(c, bi, instr) {
 			anyRemovable = true
 		}
 	}
@@ -54,7 +132,7 @@ func bceLoopBlock(f @ir.Func, d @DomInfo, bi int) {
 	var kept @vec.Vec[@ir.Instr] = vec.New[@ir.Instr]()
 	for ii := 0; ii < len(blk.Instrs); ii++ {
 		var instr @ir.Instr = blk.Instrs[ii]
-		if instr.Op == iropcode.OP_BOUNDS_CHECK && loopBCEEliminable(f, d, bi, instr) {
+		if instr.Op == iropcode.OP_BOUNDS_CHECK && loopBCEEliminable(c, bi, instr) {
 			continue
 		}
 		kept.Push(instr)
@@ -63,8 +141,10 @@ func bceLoopBlock(f @ir.Func, d @DomInfo, bi int) {
 }
 
 // loopBCEEliminable reports whether the bounds check in block `checkBi` proves
-// all three obligations for its index and length.  Pure (no mutation).
-func loopBCEEliminable(f @ir.Func, d @DomInfo, checkBi int, check @ir.Instr) bool {
+// all three obligations for its index and length.  It changes no IR.
+func loopBCEEliminable(c @bceCtx, checkBi int, check @ir.Instr) bool {
+	var f @ir.Func = c.f
+	var d @DomInfo = c.d
 	if len(check.Args) < 2 {
 		return false
 	}
@@ -75,15 +155,15 @@ func loopBCEEliminable(f @ir.Func, d @DomInfo, checkBi int, check @ir.Instr) boo
 	if idx == nil || idx.Op != iropcode.OP_PHI || len(idx.Phis) != 2 {
 		return false
 	}
-	var pBlk int = instrBlockIndex(f, idx)
+	var pBlk int = c.instrBlock(idx)
 	if pBlk < 0 {
 		return false
 	}
 
 	// Classify the phi entries: the latch (back-edge) block is dominated by P's
 	// block H; the init (preheader) block is not.  Exactly one of each.
-	var e0 int = irbuild.BlockIndexIn(f, idx.Phis[0].Block)
-	var e1 int = irbuild.BlockIndexIn(f, idx.Phis[1].Block)
+	var e0 int = blockIndexOf(c.at, idx.Phis[0].Block)
+	var e1 int = blockIndexOf(c.at, idx.Phis[1].Block)
 	if e0 < 0 || e1 < 0 {
 		return false
 	}
@@ -121,7 +201,7 @@ func loopBCEEliminable(f @ir.Func, d @DomInfo, checkBi int, check @ir.Instr) boo
 		return false
 	}
 	var l @ir.Instr = cond.Args[1]
-	var tBlk int = irbuild.BlockIndexIn(f, term.Block1) // true target
+	var tBlk int = blockIndexOf(c.at, term.Block1) // true target
 	if tBlk < 0 || !d.Dominates(tBlk, checkBi) {
 		return false
 	}
@@ -132,17 +212,17 @@ func loopBCEEliminable(f @ir.Func, d @DomInfo, checkBi int, check @ir.Instr) boo
 	// P >= L), and the guard must be the loop's exit test, its false arm F leaving
 	// the loop.  Otherwise the loop goes on through F, P keeps stepping past L and
 	// wraps negative, and P < L holds again for an index out of bounds.
-	var fBlk int = irbuild.BlockIndexIn(f, term.Block2)
+	var fBlk int = blockIndexOf(c.at, term.Block2)
 	if fBlk < 0 || fBlk == tBlk || len(d.Preds[tBlk]) != 1 || d.Preds[tBlk][0] != pBlk {
 		return false
 	}
 
 	// L provably <= len, so P < L <= len.  (Checked before the natural-loop walk,
-	// which costs a pass over the loop.)
+	// which costs a pass over the loop the first time its header is asked about.)
 	if !lengthProvablyLE(l, lenv, idx.Typ) {
 		return false
 	}
-	return !naturalLoopBody(d, pBlk, d.NumBlocks)[fBlk]
+	return !c.inLoop(pBlk, fBlk)
 }
 
 // isUnitStep reports whether step is `p + 1` (either operand order).
@@ -213,17 +293,4 @@ func guardBoundValue(l @ir.Instr, cmpTyp @types.Type) (int64, bool) {
 		return 0, false
 	}
 	return l.IntVal, true
-}
-
-// instrBlockIndex returns the index of the block containing instr, or -1.
-func instrBlockIndex(f @ir.Func, instr @ir.Instr) int {
-	for bi := 0; bi < len(f.Blocks); bi++ {
-		var blk @ir.Block = f.Blocks[bi]
-		for ii := 0; ii < len(blk.Instrs); ii++ {
-			if blk.Instrs[ii] == instr {
-				return bi
-			}
-		}
-	}
-	return -1
 }

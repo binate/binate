@@ -15,7 +15,8 @@
 # and native code holding the LAST reference to a bytecode capturing closure,
 # whose release calls the destructor in the closure's vtable slot 0, and a native
 # call of a bytecode function whose first frame does not fit the VM's stack, where
-# the trampoline releases the arguments the callee would have owned.
+# the trampoline releases the arguments the callee would have owned, and one whose
+# arguments take more words than the trampoline carries, which stops the program.
 #
 # This is the counterpart of xmiface.sh (which covers VM-caller -> NATIVE-callee
 # interface dispatch); here the caller is NATIVE and the callee is BYTECODE, so
@@ -105,6 +106,12 @@ func CallW(f @func(W) int, b @Box) int
 
 // CallG calls f with b as a Getter, and prints how far the call moved b's refcount.
 func CallG(f @func(@Getter) int, b @Box) int
+
+// Call7 calls f with 1 .. 7 and returns its result.
+func Call7(f @func(int, int, int, int, int, int, int) int) int
+
+// Call8 calls f with 1 .. 8 and returns its result.
+func Call8(f @func(int, int, int, int, int, int, int, int) int) int
 EOF
 
 cat > "$L_ROOT/pkg/xmfv/xmfv.bn" <<'EOF'
@@ -166,6 +173,14 @@ func CallG(f @func(@Getter) int, b @Box) int {
 	var r int = f(g)
 	testing.Println(rt.Refcount(p) - before)
 	return r
+}
+
+func Call7(f @func(int, int, int, int, int, int, int) int) int {
+	return f(1, 2, 3, 4, 5, 6, 7)
+}
+
+func Call8(f @func(int, int, int, int, int, int, int, int) int) int {
+	return f(1, 2, 3, 4, 5, 6, 7, 8)
 }
 EOF
 
@@ -460,6 +475,31 @@ func main() {
 }
 EOF
 
+# ---- a callee wider than the trampoline ----
+# The trampolines a compiled caller reaches carry seven argument words: a closure
+# taking seven, after its capture, runs with all of them; sum8 takes eight, so the call
+# stops the program rather than run sum8 with k = 0 (which printed 28, not 828).
+cat > "$TMP/prog6.bn" <<'EOF'
+package "main"
+
+import "pkg/builtins/testing"
+import "pkg/xmfv"
+
+func sum8(a int, b int, c int, d int, e int, g int, h int, k int) int {
+	return a + b + c + d + e + g + h + k * 100
+}
+
+func main() {
+	var n int = 1000
+	var seven @func(int, int, int, int, int, int, int) int = func(a int, b int, c int, d int,
+			e int, g int, h int) int {
+		return n + a + b + c + d + e + g + h * 100
+	}
+	testing.Println(xmfv.Call7(seven)) // 1721: the capture and all seven words
+	testing.Println(xmfv.Call8(sum8))
+}
+EOF
+
 # ---- build gen1, then the host (with the fixture on the search paths) ----
 build_gen1
 IFACES="$("$BINATE_DIR/scripts/binate-paths.sh" --iface --base "$BINATE_DIR" --prepend "$I_ROOT")"
@@ -534,6 +574,13 @@ check_eq "cross-mode-unstarted-callee-releases-iface-arg" "$out" "0
 6
 0
 runtime error: stack overflow"
+
+# A callee taking more argument words than the trampoline carries stops the program
+# (vmPanic) instead of running with zeroes for the words past the seventh.
+out=$("$HOST_BIN" "$TMP/prog6.bn" "$IFACES" "$IMPLS" 2>&1) || true
+check_eq "cross-mode-callee-wider-than-trampoline-stops" "$out" "1721
+panic: vm: a compiled caller passes a bytecode function at most 7 argument words, and this one \
+takes more: main.sum8"
 
 echo ""
 echo "=== Summary: $PASSES passed, $FAILS failed ==="

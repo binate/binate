@@ -13,7 +13,10 @@
 #     `main.add`), lldb reads the function's parameters, a struct one included: the
 #     setup of their frame slots comes before the first location in the function;
 #   - at -O1, a breakpoint on a function whose first statement is an `if` stops on the
-#     `if`'s line, the struct parameter readable: the branch carries its statement's line.
+#     `if`'s line, the struct parameter readable: the branch carries its statement's line;
+#   - at -O1, a breakpoint on a line of a function inlined into main stops in an
+#     `[inlined]` frame of it, its caller main at the call's line: the inlined code's
+#     locations are in the callee, inlined at the call.
 #
 # macOS only: lldb, dsymutil and the debug map are the Mach-O side.  An ELF link copies
 # the DWARF into the program itself.
@@ -141,4 +144,49 @@ if ! grep -q "walk(p=.*) at main.bn:12" "$TMP/run2.log" ||
     exit 1
 fi
 
-echo "PASS: a bnc -g program debugs under lldb (prog.dSYM, line breakpoint, parameters, -O1)"
+# At -O1, scale is inlined into main (a small leaf); a breakpoint on its line 7 stops in
+# scale's inlined frame, main's frame below it at the call's line 12, where code located in
+# main's own subprogram would stop in main.  (Line 6's multiply is fused into line 7's add,
+# so line 6 has no code.)  n comes from the arguments, so the call is not folded away.
+# lldb versions put a frame's `[inlined]` before its function or after its line.  clang
+# drops debug info it rejects with only a warning, so the compile's output is checked.
+mkdir "$TMP/src3"
+cat > "$TMP/src3/main.bn" <<'BN'
+package "main"
+
+import "pkg/std/os"
+
+func scale(x int, k int) int {
+	var y int = x * k
+	return y + 1
+}
+
+func main() {
+	var n int = len(os.Args())
+	os.Exit(scale(n, 3) - 4)
+}
+BN
+PROG3="$TMP/prog3"
+if ! "$BNC" -g -O1 -I "$IFACE" -L "$IMPL" -o "$PROG3" "$TMP/src3/main.bn" \
+        > "$TMP/bnc3.log" 2>&1; then
+    echo "FAIL: bnc -g -O1 of the inlining program failed" >&2
+    cat "$TMP/bnc3.log" >&2
+    exit 1
+fi
+if grep -q "invalid debug info" "$TMP/bnc3.log"; then
+    echo "FAIL: clang rejected the inlining program's debug info" >&2
+    cat "$TMP/bnc3.log" >&2
+    exit 1
+fi
+lldb -b -o "breakpoint set -f main.bn -l 7" -o run -o bt -o kill \
+        "$PROG3" > "$TMP/run3.log" 2>&1 || true
+FRAME0=$(grep "frame #0:" "$TMP/run3.log" | head -1)
+if ! printf '%s\n' "$FRAME0" | grep -q "\[inlined\]" ||
+        ! printf '%s\n' "$FRAME0" | grep -q "scale.* at main\.bn:7" ||
+        ! grep -q "frame #1: .*main.* at main\.bn:12" "$TMP/run3.log"; then
+    echo "FAIL: at -O1, the breakpoint in the inlined scale did not stop in its inlined frame" >&2
+    cat "$TMP/run3.log" >&2
+    exit 1
+fi
+
+echo "PASS: a bnc -g program debugs under lldb (dSYM, line breakpoint, parameters, -O1, inlining)"

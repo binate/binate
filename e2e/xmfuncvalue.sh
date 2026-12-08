@@ -15,8 +15,9 @@
 # and native code holding the LAST reference to a bytecode capturing closure,
 # whose release calls the destructor in the closure's vtable slot 0, and a native
 # call of a bytecode function whose first frame does not fit the VM's stack, where
-# the trampoline releases the arguments the callee would have owned, and one whose
-# arguments take more words than the trampoline carries, which stops the program.
+# the trampoline releases the arguments the callee would have owned, and calls of
+# bytecode functions and interface methods whose arguments take more words than a call
+# slot carries, which go through the callee's call_packed slot (TrampolinePacked).
 #
 # This is the counterpart of xmiface.sh (which covers VM-caller -> NATIVE-callee
 # interface dispatch); here the caller is NATIVE and the callee is BYTECODE, so
@@ -112,6 +113,66 @@ func Call7(f @func(int, int, int, int, int, int, int) int) int
 
 // Call8 calls f with 1 .. 8 and returns its result.
 func Call8(f @func(int, int, int, int, int, int, int, int) int) int
+
+// CallMixed calls f with 1 .. 6, then -3, 250, -70000, 1.5, -2.25, true and
+// 5000000000, and returns its result.
+func CallMixed(f @func(int, int, int, int, int, int, int8, uint8, int32, float32, float64, bool,
+		int64) int) int
+
+// Pt is a struct of two words; a function value takes it by address.
+type Pt struct {
+	X int
+	Y int
+}
+
+// CallAgg calls f with 1 .. 7, "hello" and Pt{3, 4}, and returns its result.
+func CallAgg(f @func(int, int, int, int, int, int, int, @[]char, Pt) int) int
+
+// CallStr calls f with 1 .. 8 and returns the length of the slice it returns times
+// 1000, plus its last character.
+func CallStr(f @func(int, int, int, int, int, int, int, int) @[]char) int
+
+// CallPair calls f with 1 .. 8 and folds its two results into a * 1000 + b.
+func CallPair(f @func(int, int, int, int, int, int, int, int) (int, int)) int
+
+interface Wide {
+	Sum(a int, b int, c int, d int, e int, g int, h int) int
+}
+
+// CallWide calls w.Sum with 1 .. 7 and returns its result.
+func CallWide(w @Wide) int
+
+type P3 struct {
+	X int
+	Y int
+	Z int
+}
+
+type E struct {}
+
+type W4 struct {
+	A int32
+}
+
+interface WideR {
+	Two(a int, b int, c int, d int, e int, g int, h int) (int, int)
+	Agg(a int, b int, c int, d int, e int, g int, h int) P3
+	Neg(a int, b int, c int, d int, e int, g int, h int) int8
+	Fl(a int, b int, c int, d int, e int, g int, h int) float32
+	Sm(a int, b int, c int, d int, e int, g int, h int) W4
+}
+
+// CallWideR calls each of w's methods with 1 .. 7 and prints what it returns.
+func CallWideR(w @WideR)
+
+// CallZ calls f with 1 .. 6, an E and 7, 8, and returns its result.
+func CallZ(f @func(int, int, int, int, int, int, E, int, int) int) int
+
+// CallSmall calls f with 1 .. 7 and a W4 of -77, and returns the W4 it returns.
+func CallSmall(f @func(int, int, int, int, int, int, int, W4) W4) int
+
+// CallI64 calls f with 1 .. 7 and -5000000000, and returns its result.
+func CallI64(f @func(int64, int64, int64, int64, int64, int64, int64, int64) int64) int64
 EOF
 
 cat > "$L_ROOT/pkg/xmfv/xmfv.bn" <<'EOF'
@@ -181,6 +242,66 @@ func Call7(f @func(int, int, int, int, int, int, int) int) int {
 
 func Call8(f @func(int, int, int, int, int, int, int, int) int) int {
 	return f(1, 2, 3, 4, 5, 6, 7, 8)
+}
+
+func CallMixed(f @func(int, int, int, int, int, int, int8, uint8, int32, float32, float64, bool,
+		int64) int) int {
+	return f(1, 2, 3, 4, 5, 6, -3, 250, -70000, 1.5, -2.25, true, 5000000000)
+}
+
+func CallAgg(f @func(int, int, int, int, int, int, int, @[]char, Pt) int) int {
+	var p Pt
+	p.X = 3
+	p.Y = 4
+	var s @[]char = "hello"
+	return f(1, 2, 3, 4, 5, 6, 7, s, p)
+}
+
+func CallStr(f @func(int, int, int, int, int, int, int, int) @[]char) int {
+	var s @[]char = f(1, 2, 3, 4, 5, 6, 7, 8)
+	return len(s) * 1000 + cast(int, s[len(s) - 1])
+}
+
+func CallPair(f @func(int, int, int, int, int, int, int, int) (int, int)) int {
+	var a int
+	var b int
+	a, b = f(1, 2, 3, 4, 5, 6, 7, 8)
+	return a * 1000 + b
+}
+
+func CallWide(w @Wide) int {
+	return w.Sum(1, 2, 3, 4, 5, 6, 7)
+}
+
+func CallWideR(w @WideR) {
+	var a int
+	var b int
+	a, b = w.Two(1, 2, 3, 4, 5, 6, 7)
+	var p P3 = w.Agg(1, 2, 3, 4, 5, 6, 7)
+	var n int8 = w.Neg(1, 2, 3, 4, 5, 6, 7)
+	var f float32 = w.Fl(1, 2, 3, 4, 5, 6, 7)
+	var s W4 = w.Sm(1, 2, 3, 4, 5, 6, 7)
+	testing.Println(a * 1000 + b)
+	testing.Println(p.X + p.Y * 100 + p.Z * 10000)
+	testing.Println(cast(int, n))
+	testing.Println(f == 1.5)
+	testing.Println(cast(int, s.A))
+}
+
+func CallZ(f @func(int, int, int, int, int, int, E, int, int) int) int {
+	var z E
+	return f(1, 2, 3, 4, 5, 6, z, 7, 8)
+}
+
+func CallSmall(f @func(int, int, int, int, int, int, int, W4) W4) int {
+	var w W4
+	w.A = -77
+	var r W4 = f(1, 2, 3, 4, 5, 6, 7, w)
+	return cast(int, r.A)
+}
+
+func CallI64(f @func(int64, int64, int64, int64, int64, int64, int64, int64) int64) int64 {
+	return f(1, 2, 3, 4, 5, 6, 7, -5000000000)
 }
 EOF
 
@@ -475,10 +596,13 @@ func main() {
 }
 EOF
 
-# ---- a callee wider than the trampoline ----
-# The trampolines a compiled caller reaches carry seven argument words: a closure
-# taking seven, after its capture, runs with all of them; sum8 takes eight, so the call
-# stops the program rather than run sum8 with k = 0 (which printed 28, not 828).
+# ---- callees wider than a call slot ----
+# A call slot carries seven argument words: a closure taking seven, after its capture,
+# runs with all of them through the trampoline.  Every wider call goes through the
+# callee's call_packed slot: eight ints (a function and a capturing closure), each
+# scalar kind past the seventh word (a signed one sign-extended in its word, as the VM
+# keeps it), a slice and a struct by address, a slice result, two results, and an
+# interface method of a bytecode impl, whose receiver is the eighth word.
 cat > "$TMP/prog6.bn" <<'EOF'
 package "main"
 
@@ -489,6 +613,48 @@ func sum8(a int, b int, c int, d int, e int, g int, h int, k int) int {
 	return a + b + c + d + e + g + h + k * 100
 }
 
+// mixed returns a bit for each argument that arrived right.
+func mixed(a int, b int, c int, d int, e int, g int, i8 int8, u8 uint8, i32 int32, f32 float32,
+		f64 float64, t bool, i64 int64) int {
+	var r int = 0
+	if a + b + c + d + e + g == 21 { r = r | 1 }
+	if i8 == -3 { r = r | 2 }
+	if u8 == 250 { r = r | 4 }
+	if i32 == -70000 { r = r | 8 }
+	if f32 == 1.5 { r = r | 16 }
+	if f64 == -2.25 { r = r | 32 }
+	if t { r = r | 64 }
+	if i64 == 5000000000 { r = r | 128 }
+	if cast(int, i8) < 0 { r = r | 256 }
+	return r
+}
+
+func agg(a int, b int, c int, d int, e int, g int, h int, s @[]char, p xmfv.Pt) int {
+	return a + b + c + d + e + g + h + len(s) * 100 + p.X * 1000 + p.Y * 10000
+}
+
+func str8(a int, b int, c int, d int, e int, g int, h int, k int) @[]char {
+	var s @[]char = make_slice(char, a + k)
+	for i := 0; i < len(s); i++ {
+		s[i] = 'a' + cast(char, i)
+	}
+	return s
+}
+
+func pair8(a int, b int, c int, d int, e int, g int, h int, k int) (int, int) {
+	return a + b + c + d, e + g + h + k * 10
+}
+
+type Adder struct {
+	Base int
+}
+
+func (x *Adder) Sum(a int, b int, c int, d int, e int, g int, h int) int {
+	return x.Base + a + b + c + d + e + g + h * 100
+}
+
+impl *Adder : xmfv.Wide
+
 func main() {
 	var n int = 1000
 	var seven @func(int, int, int, int, int, int, int) int = func(a int, b int, c int, d int,
@@ -496,7 +662,84 @@ func main() {
 		return n + a + b + c + d + e + g + h * 100
 	}
 	testing.Println(xmfv.Call7(seven)) // 1721: the capture and all seven words
-	testing.Println(xmfv.Call8(sum8))
+	testing.Println(xmfv.Call8(sum8)) // 828
+	var eight @func(int, int, int, int, int, int, int, int) int = func(a int, b int, c int, d int,
+			e int, g int, h int, k int) int {
+		return n + a + b + c + d + e + g + h + k * 100
+	}
+	testing.Println(xmfv.Call8(eight)) // 1828
+	testing.Println(xmfv.CallMixed(mixed)) // 511: every bit
+	testing.Println(xmfv.CallAgg(agg)) // 43528
+	testing.Println(xmfv.CallStr(str8)) // 9105: nine characters, the last 'i'
+	testing.Println(xmfv.CallPair(pair8)) // 10098
+	var ad @Adder = make(Adder)
+	ad.Base = 5000
+	testing.Println(xmfv.CallWide(ad)) // 5721
+}
+EOF
+
+# The results of a bytecode impl's wide interface methods -- two, a struct by its
+# result buffer, a negative int8, a float32, a small struct -- and a zero-size
+# argument, a small struct argument and result, and int64s.
+cat > "$TMP/prog7.bn" <<'EOF'
+package "main"
+
+import "pkg/builtins/testing"
+import "pkg/xmfv"
+
+type Obj struct {
+	Base int
+}
+
+func (o *Obj) Two(a int, b int, c int, d int, e int, g int, h int) (int, int) {
+	return o.Base + a + b + c + d, e + g + h
+}
+
+func (o *Obj) Agg(a int, b int, c int, d int, e int, g int, h int) xmfv.P3 {
+	var p xmfv.P3
+	p.X = o.Base + a
+	p.Y = b + c + d
+	p.Z = e + g + h * 10
+	return p
+}
+
+func (o *Obj) Neg(a int, b int, c int, d int, e int, g int, h int) int8 {
+	return cast(int8, -h)
+}
+
+func (o *Obj) Fl(a int, b int, c int, d int, e int, g int, h int) float32 {
+	return 1.5
+}
+
+func (o *Obj) Sm(a int, b int, c int, d int, e int, g int, h int) xmfv.W4 {
+	var w xmfv.W4
+	w.A = cast(int32, o.Base + h)
+	return w
+}
+
+impl *Obj : xmfv.WideR
+
+func zs(a int, b int, c int, d int, e int, g int, z xmfv.E, h int, k int) int {
+	return a + b + c + d + e + g + h * 10 + k * 100
+}
+
+func sm(a int, b int, c int, d int, e int, g int, h int, w xmfv.W4) xmfv.W4 {
+	var r xmfv.W4
+	r.A = w.A * 2 + cast(int32, h)
+	return r
+}
+
+func i64s(a int64, b int64, c int64, d int64, e int64, g int64, h int64, k int64) int64 {
+	return a + b + c + d + e + g + h + k
+}
+
+func main() {
+	var o @Obj = make(Obj)
+	o.Base = 100
+	xmfv.CallWideR(o) // 110018, 811001, -7, true, 107
+	testing.Println(xmfv.CallZ(zs)) // 891
+	testing.Println(xmfv.CallSmall(sm)) // -147
+	testing.Println(xmfv.CallI64(i64s)) // -4999999972
 }
 EOF
 
@@ -575,12 +818,26 @@ check_eq "cross-mode-unstarted-callee-releases-iface-arg" "$out" "0
 0
 runtime error: stack overflow"
 
-# A callee taking more argument words than the trampoline carries stops the program
-# (vmPanic) instead of running with zeroes for the words past the seventh.
+# Calls wider than a call slot go through call_packed and get every argument word.
 out=$("$HOST_BIN" "$TMP/prog6.bn" "$IFACES" "$IMPLS" 2>&1) || true
-check_eq "cross-mode-callee-wider-than-trampoline-stops" "$out" "1721
-panic: vm: a compiled caller passes a bytecode function at most 7 argument words, and this one \
-takes more: main.sum8"
+check_eq "cross-mode-callee-wider-than-call-slot" "$out" "1721
+828
+1828
+511
+43528
+9105
+10098
+5721"
+
+out=$("$HOST_BIN" "$TMP/prog7.bn" "$IFACES" "$IMPLS" 2>&1) || true
+check_eq "cross-mode-wide-call-result-and-argument-shapes" "$out" "110018
+811001
+-7
+true
+107
+891
+-147
+-4999999972"
 
 echo ""
 echo "=== Summary: $PASSES passed, $FAILS failed ==="

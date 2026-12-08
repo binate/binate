@@ -178,6 +178,33 @@ _start:
 EOF
 echo "PASS: wdata links to a dynamically-linked x86-64 ELF (writable .data + .bss)"
 
+# ----- largemodel: gcc's `-mcmodel=large -fPIC` code reaching libc: the GOT from the PIC
+#       prologue's GOTPC64, libc's stdout through the GOT64 offset of its slot, and exit
+#       called through the PLTOFF64 offset of its PLT entry; exit 42 iff stdout is non-null. -----
+asm_link_dyn largemodel <<'EOF'
+.arch x64
+.section text
+.global _start
+.global stdout
+.global exit
+_start:
+	lea r15, [rip + _start]
+	movabs r11, offset _GLOBAL_OFFSET_TABLE_ - _start
+	add r15, r11
+	movabs rax, offset stdout@GOT
+	mov rax, [r15 + rax]
+	mov rax, [rax]
+	mov edi, 0
+	test rax, rax
+	jz Lcall
+	mov edi, 42
+Lcall:
+	movabs r11, offset exit@PLTOFF
+	add r11, r15
+	call r11
+EOF
+echo "PASS: largemodel links to a dynamically-linked x86-64 ELF (GOTPC64, GOT64, PLTOFF64)"
+
 # ----- ctors: C constructors and a destructor run.  clang compiles two C objects: ctors.c has
 #       a default-priority constructor that prints, a destructor that prints, and a main that
 #       returns 42 only if both constructors ran in priority order; ctors101.c, linked after it,
@@ -474,6 +501,18 @@ if [ "$RAN" = 1 ]; then
     echo "PASS: wdata ran — mutated a .data and a .bss global and exited 42"
 else
     echo "SKIP: wdata not run here ($_skip_note) — build+structure verified"
+fi
+
+run_dyn largemodel
+if [ "$RAN" = 1 ]; then
+    if [ "$CODE" != 42 ]; then
+        echo "FAIL: largemodel expected exit 42 (stdout through GOT64, exit through PLTOFF64)," \
+            "got $CODE" >&2
+        exit 1
+    fi
+    echo "PASS: largemodel ran — read libc stdout through a GOT64 slot, called exit through PLTOFF64"
+else
+    echo "SKIP: largemodel not run here ($_skip_note) — build+structure verified"
 fi
 
 # ----- multi-lib -l: relink exit42, additionally naming a SECOND shared library via

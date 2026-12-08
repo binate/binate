@@ -4,6 +4,8 @@ import "pkg/binate/ast"
 import "pkg/binate/constval"
 import "pkg/binate/token"
 import "pkg/binate/types"
+import "pkg/std/containers/vec"
+import "pkg/stdx/slices"
 
 // Array dimensions.  Types resolve in pass 1, before expressions are checked,
 // so a dimension is evaluated whole with constval (evalConst) rather than read
@@ -28,15 +30,20 @@ const (
 // evalArrayLen evaluates the array dimension e, and returns its length when it
 // is known and its outcome.  One left without a value by a variable's
 // placeholder is a variable type cycle (placeholderPoisoned).  Meanwhile the
-// batch counts it as an array length being evaluated (LenDepth).
+// batch counts it as an array length being evaluated (LenDepth), and the
+// operands its evaluation types by their heads alone are noted (DimLenHeads).
 func evalArrayLen(c @Checker, e @ast.Expr) (int64, int) {
 	var b @DeclBatch = c.Batch
 	if b != nil {
 		b.LenDepth = b.LenDepth + 1
 	}
+	var heads int = len(c.DimLenHeads)
+	c.DimLenDepth = c.DimLenDepth + 1
 	var n int64
 	var st int
 	n, st = evalArrayLenIn(c, e)
+	c.DimLenDepth = c.DimLenDepth - 1
+	c.DimLenHeads = c.DimLenHeads[:heads]
 	if b != nil {
 		b.LenDepth = b.LenDepth - 1
 	}
@@ -54,6 +61,9 @@ func evalArrayLenIn(c @Checker, e @ast.Expr) (int64, int) {
 	var st int
 	var at @ast.Expr
 	v, st, at = evalDimConst(c, e)
+	if st != constval.DEPENDENT {
+		validateDimLenOperands(c, e)
+	}
 	if st == constval.OK {
 		if v.IsBool {
 			addCheckError(c, e.Pos, "array length must be a constant integer")
@@ -73,8 +83,12 @@ func evalArrayLenIn(c @Checker, e @ast.Expr) (int64, int) {
 	if st == constval.DEPENDENT {
 		// Each instance's check evaluates it with the type arguments bound
 		// (gen.mono.check); its `len` operands are checked here, so one that
-		// is not an array is reported in the generic body itself.
-		if !checkDimLenOperands(c, e) {
+		// is not an array is reported in the generic body itself.  Those the
+		// evaluation stopped before (`sizeof(T) + len(e)`) are typed here first,
+		// and then validated.
+		var arrays bool = checkDimLenOperands(c, e)
+		validateDimLenOperands(c, e)
+		if !arrays {
 			addCheckError(c, e.Pos, "array length must be a constant integer")
 			return 0, lenInvalid
 		}
@@ -200,33 +214,134 @@ func targetIntMax() int64 {
 	return (cast(int64, 1) << (bits - 1)) - 1
 }
 
+// lenLeftToCheck reports whether the `len` operand e of an array length is typed
+// by its head alone and checked in full elsewhere: queued for its declaration
+// context's check (queuedLenHead), or noted by the length's evaluation
+// (noteHeadOnlyLen).
+func lenLeftToCheck(c @Checker, e @ast.Expr) bool {
+	if queuedLenHead(c, e) != nil {
+		return true
+	}
+	for i := 0; i < len(c.DimLenHeads); i++ {
+		if c.DimLenHeads[i] == e {
+			return true
+		}
+	}
+	return false
+}
+
+// noteHeadOnlyLen notes, while an array length is evaluated, that its `len` operand
+// e is typed by its head alone and checked in full elsewhere: with the instance's
+// check, in a resolution for identity alone (lenOperandType), or by its package's
+// own check, in a `.bni` an importer resolves (bniLenHead).
+func noteHeadOnlyLen(c @Checker, e @ast.Expr) {
+	if c.DimLenDepth > 0 {
+		c.DimLenHeads = slices.Append[@ast.Expr](c.DimLenHeads, e)
+	}
+}
+
+// bniLenHead returns the type of `len`'s operand e in a `.bni` an importer resolves
+// (bniHeadTyped): its head's, along the chain its length reads (initHeadType), the
+// operand checked by its package's own check -- or nil when it has no head.  In an
+// array length the `.bni`'s build resolves, the length's validation leaves it
+// (noteHeadOnlyLen) to the build's end (keepBniHeadLen): validated now, a
+// `sizeof(T)` in its head's arguments, in T's own length, would lay out T while T
+// is resolved.
+func bniLenHead(c @Checker, e @ast.Expr) @types.Type {
+	var t @types.Type = initHeadType(c, e, true)
+	if t != nil && c.BniBuild != nil && c.DimLenDepth > 0 {
+		noteHeadOnlyLen(c, e)
+		keepBniHeadLen(c, e)
+	}
+	return t
+}
+
+// bniHeadLen is a `len` operand of a `.bni`'s array length, typed by its head, with
+// the scope it is read in (keepBniHeadLen).
+type bniHeadLen struct {
+	e @ast.Expr
+	s @Scope
+}
+
+// keepBniHeadLen keeps `len` operand e, read in c.Scope, to be validated at the end
+// of the `.bni`'s build (validateBniHeadLens).
+func keepBniHeadLen(c @Checker, e @ast.Expr) {
+	var bb @BniBuild = c.BniBuild
+	if bb.HeadLens == nil { bb.HeadLens = vec.New[bniHeadLen]() }
+	var k bniHeadLen
+	k.e = e
+	k.s = c.Scope
+	bb.HeadLens.Push(k)
+}
+
+// validateBniHeadLens validates the `len` operands the `.bni`'s build kept
+// (keepBniHeadLen), each in its scope, as an array length's validation does an
+// operand checked nowhere else (validateDimLenOperands): a malformed escape, a
+// `sizeof` or `alignof` of a type opaque or ill-formed.  An interface-only import is
+// never checked; where the package's own check runs, it reports the same errors,
+// which dedupe.
+func validateBniHeadLens(c @Checker) {
+	var bb @BniBuild = c.BniBuild
+	if bb.HeadLens == nil { return }
+	var saved @Scope = c.Scope
+	for i := 0; i < bb.HeadLens.Len(); i++ {
+		var k bniHeadLen = bb.HeadLens.Get(i)
+		c.Scope = k.s
+		walkDimValidation(c, k.e, false)
+		walkDimValidation(c, k.e, true)
+	}
+	c.Scope = saved
+}
+
 // validateDimExpr reports what checkExpr would in array-dimension expression
 // `e`, which is evaluated with constval (evalConst) and never checked: a
 // malformed escape in a char literal (`['\q']int`, checkExpr's EXPR_CHAR_LIT
 // arm) and a sizeof / alignof operand that embeds an opaque type by value or
 // breaks the rules on forming a type (checkBuiltinCall's arm, checkValueOfType),
-// with the same messages.  The operand's size is held to the target's limit
-// where the evaluation reads its layout (checkerEnv.Type).  Errors dedupe, so
-// re-resolving the same array type across passes reports each once.
+// with the same messages -- outside its `len` operands, which the length's
+// evaluation may queue to be checked in full (validateDimLenOperands).  The
+// operand's size is held to the target's limit where the evaluation reads its
+// layout (checkerEnv.Type).  Errors dedupe, so re-resolving the same array type
+// across passes reports each once.
 func validateDimExpr(c @Checker, e @ast.Expr) {
+	walkDimValidation(c, e, false)
+}
+
+// validateDimLenOperands validates (validateDimExpr) the `len` operands of array
+// dimension e that its evaluation did not leave to a check made elsewhere
+// (lenLeftToCheck), once it is evaluated.  Such a check is made once the
+// declarations the operand reads have their types and layouts, and reports the
+// same errors: `sizeof(T)` in the arguments of `len(f(cast(int, sizeof(T))))`, in
+// T's own length, needs T laid out, which it is not while T is collected.  One the
+// evaluation checked at once, or did not reach (after an operand that stops it), is
+// validated here.
+func validateDimLenOperands(c @Checker, e @ast.Expr) {
+	walkDimValidation(c, e, true)
+}
+
+// walkDimValidation validates array-dimension expression e outside its `len`
+// operands or, with lenOperands, inside those its evaluation did not leave to a
+// check made elsewhere, and in their own `len` operands alike.
+func walkDimValidation(c @Checker, e @ast.Expr, lenOperands bool) {
 	if e == nil {
 		return
 	}
 	if e.Kind == ast.EXPR_CHAR_LIT {
-		checkCharLitEscapes(c, e.Name, e.Pos)
+		if !lenOperands { checkCharLitEscapes(c, e.Name, e.Pos) }
 		return
 	}
 	if e.Kind == ast.EXPR_UNARY {
-		validateDimExpr(c, e.X)
+		walkDimValidation(c, e.X, lenOperands)
 		return
 	}
 	if e.Kind == ast.EXPR_BINARY {
-		validateDimExpr(c, e.X)
-		validateDimExpr(c, e.Y)
+		walkDimValidation(c, e.X, lenOperands)
+		walkDimValidation(c, e.Y, lenOperands)
 		return
 	}
 	if e.Kind == ast.EXPR_BUILTIN &&
 			(e.Op == cast(int, token.SIZEOF) || e.Op == cast(int, token.ALIGNOF)) && e.TypeRef != nil {
+		if lenOperands { return }
 		var t @types.Type = resolveTypeExpr(c, e.TypeRef)
 		if prepareLayout(c, t, e.TypeRef.Pos) && !layoutNotBuilt(c, t, e.TypeRef.Pos) &&
 				requireNoOpaqueByValue(c, t, e.Pos,
@@ -235,9 +350,16 @@ func validateDimExpr(c @Checker, e @ast.Expr) {
 		}
 		return
 	}
+	if e.Kind == ast.EXPR_BUILTIN && e.Op == cast(int, token.LEN) && len(e.Args) == 1 {
+		if lenOperands && !lenLeftToCheck(c, e.Args[0]) {
+			walkDimValidation(c, e.Args[0], false)
+			walkDimValidation(c, e.Args[0], true)
+		}
+		return
+	}
 	if e.Kind == ast.EXPR_BUILTIN || e.Kind == ast.EXPR_CALL {
 		for i := 0; i < len(e.Args); i++ {
-			validateDimExpr(c, e.Args[i])
+			walkDimValidation(c, e.Args[i], lenOperands)
 		}
 	}
 }

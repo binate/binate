@@ -7,11 +7,11 @@
 #
 # This is the forward counterpart of xmfuncvalue.sh (which passes a BYTECODE func
 # value INTO native code).  Here the producer is NATIVE and the caller is
-# BYTECODE, so the VM's execCallFuncValue reads the func value's `data` word.  A
-# native capturing closure's data must carry a kind discriminator the VM
-# recognizes (DATA_KIND_COMPILED_CLOSURE); without it the VM reads capture-word-0 as
-# a kind tag and either panics ("unsupported function-value data kind") or, if a
-# captured value happens to equal a VM kind (1/2), silently MISDISPATCHES.
+# BYTECODE, so the VM's execCallFuncValue must tell the value from its own without
+# reading its `data` word, which here points at the closure's untagged env struct:
+# it goes by the vtable's call_packed slot (TrampolinePacked for a VM function
+# value) and calls a native closure through its packed shim.  A capture word read
+# as a VM data kind would panic or, if it happened to equal one (1/2), misdispatch.
 #
 # Covers: a single-capture scalar closure, a two-capture closure, and a
 # MANAGED-capture closure (a captured @[]int, exercising the cross-boundary
@@ -267,10 +267,8 @@ check_eq() {
     fi
 }
 
-# Without the DATA_KIND_COMPILED_CLOSURE discriminator, the VM reads a capture word
-# as the func-value data kind: `add`/`sum`/`gl` panic ("unsupported function-value
-# data kind") or, if a capture equals 1/2, misdispatch.  With it, the native
-# closures dispatch via their vtable shim and print 15 / 7 / 3.
+# Read by its call_packed slot, each native closure dispatches through its packed
+# shim and prints 15 / 7 / 3; one taken for a VM value would panic or misdispatch.
 out=$("$HOST_BIN" "$TMP/prog.bn" "$IFACES" "$IMPLS" 2>&1) || true
 check_eq "native-capturing-closure-into-bytecode" "$out" "15
 7

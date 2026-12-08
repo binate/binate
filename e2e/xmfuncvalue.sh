@@ -17,7 +17,8 @@
 # call of a bytecode function whose first frame does not fit the VM's stack, where
 # the trampoline releases the arguments the callee would have owned, and calls of
 # bytecode functions and interface methods whose arguments take more words than a call
-# slot carries, which go through the callee's call_packed slot (TrampolinePacked).
+# slot carries, which go through the callee's call_packed slot (TrampolinePacked), and
+# narrow arguments, which reach the callee extended from their size.
 #
 # This is the counterpart of xmiface.sh (which covers VM-caller -> NATIVE-callee
 # interface dispatch); here the caller is NATIVE and the callee is BYTECODE, so
@@ -173,6 +174,9 @@ func CallSmall(f @func(int, int, int, int, int, int, int, W4) W4) int
 
 // CallI64 calls f with 1 .. 7 and -5000000000, and returns its result.
 func CallI64(f @func(int64, int64, int64, int64, int64, int64, int64, int64) int64) int64
+
+// CallNarrow calls f with -3, -300, -70000, 250, 65000, true and 1.5 and returns its result.
+func CallNarrow(f @func(int8, int16, int32, uint8, uint16, bool, float32) int) int
 EOF
 
 cat > "$L_ROOT/pkg/xmfv/xmfv.bn" <<'EOF'
@@ -302,6 +306,10 @@ func CallSmall(f @func(int, int, int, int, int, int, int, W4) W4) int {
 
 func CallI64(f @func(int64, int64, int64, int64, int64, int64, int64, int64) int64) int64 {
 	return f(1, 2, 3, 4, 5, 6, 7, -5000000000)
+}
+
+func CallNarrow(f @func(int8, int16, int32, uint8, uint16, bool, float32) int) int {
+	return f(-3, -300, -70000, 250, 65000, true, 1.5)
 }
 EOF
 
@@ -743,6 +751,34 @@ func main() {
 }
 EOF
 
+# ---- narrow arguments ----
+# A compiled caller guarantees only a narrow argument's low bits, and the bytecode callee
+# reads the whole register: narrow sets a bit for each argument holding the value CallNarrow
+# passes (and one for a's sign), so 255 means the trampoline extended each from its size.
+cat > "$TMP/prog8.bn" <<'EOF'
+package "main"
+
+import "pkg/builtins/testing"
+import "pkg/xmfv"
+
+func narrow(a int8, b int16, c int32, d uint8, e uint16, t bool, f float32) int {
+	var r int = 0
+	if a == -3 { r = r | 1 }
+	if b == -300 { r = r | 2 }
+	if c == -70000 { r = r | 4 }
+	if d == 250 { r = r | 8 }
+	if e == 65000 { r = r | 16 }
+	if t { r = r | 32 }
+	if f == 1.5 { r = r | 64 }
+	if cast(int, a) < 0 { r = r | 128 }
+	return r
+}
+
+func main() {
+	testing.Println(xmfv.CallNarrow(narrow)) // 255
+}
+EOF
+
 # ---- build gen1, then the host (with the fixture on the search paths) ----
 build_gen1
 IFACES="$("$BINATE_DIR/scripts/binate-paths.sh" --iface --base "$BINATE_DIR" --prepend "$I_ROOT")"
@@ -838,6 +874,10 @@ true
 891
 -147
 -4999999972"
+
+# Narrow arguments reach the bytecode callee extended from their size (abi/03 §3.3).
+out=$("$HOST_BIN" "$TMP/prog8.bn" "$IFACES" "$IMPLS" 2>&1) || true
+check_eq "cross-mode-narrow-args-extended" "$out" "255"
 
 echo ""
 echo "=== Summary: $PASSES passed, $FAILS failed ==="

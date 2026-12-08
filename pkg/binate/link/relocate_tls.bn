@@ -1,0 +1,230 @@
+package "pkg/binate/link"
+
+import "pkg/binate/buf"
+import "pkg/binate/stringutils"
+import "pkg/std/strings"
+
+// Thread-local relocations (tls.bn).  A thread-local relocation reaches only a thread-local
+// symbol, and a thread-local symbol only a thread-local relocation (but for a NONE, which patches
+// nothing): the symbol has an offset in the template, no address, so either mix would write a
+// wrong value.  A reference typed STT_TLS reaches only a thread-local definition too.  GNU ld
+// rejects a reference whose type mismatches its definition's ("TLS reference ... mismatches
+// non-TLS definition", and the reverse); lld 21 links each mix without a word.  A local-exec
+// relocation gets the symbol's offset from the thread pointer (tpOffset); bnld does not link the
+// other models.
+
+// isTlsReloc reports whether a relocation of kind, in an object for machine, is a thread-local
+// one: any TLS model's (local-exec, initial-exec, general or local-dynamic, TLS descriptors) or
+// a dynamic one a loader resolves for them.
+func isTlsReloc(machine int, kind int) bool {
+	if machine == EM_X86_64 {
+		return kind == R_X86_64_DTPMOD64 || kind == R_X86_64_DTPOFF64 || kind == R_X86_64_TPOFF64 ||
+				kind == R_X86_64_TLSGD || kind == R_X86_64_TLSLD || kind == R_X86_64_DTPOFF32 ||
+				kind == R_X86_64_GOTTPOFF || kind == R_X86_64_TPOFF32 || kind == R_X86_64_GOTPC32_TLSDESC ||
+				kind == R_X86_64_TLSDESC_CALL || kind == R_X86_64_TLSDESC || kind == R_X86_64_CODE_4_GOTTPOFF ||
+				kind == R_X86_64_CODE_4_GOTPC32_TLSDESC || kind == R_X86_64_CODE_5_GOTTPOFF ||
+				kind == R_X86_64_CODE_5_GOTPC32_TLSDESC || kind == R_X86_64_CODE_6_GOTTPOFF ||
+				kind == R_X86_64_CODE_6_GOTPC32_TLSDESC
+	}
+	if machine == EM_AARCH64 {
+		return (kind >= R_AARCH64_TLSGD_ADR_PREL21 && kind <= R_AARCH64_TLSLD_LDST128_DTPREL_LO12_NC) ||
+				(kind >= R_AARCH64_AUTH_TLSDESC_ADR_PAGE21 && kind <= R_AARCH64_AUTH_TLSDESC_ADD_LO12) ||
+				(kind >= R_AARCH64_TLS_DTPMOD64 && kind <= R_AARCH64_TLSDESC) || kind == R_AARCH64_AUTH_TLSDESC
+	}
+	if machine == EM_ARM {
+		return kind == R_ARM_TLS_DESC || kind == R_ARM_TLS_DTPMOD32 || kind == R_ARM_TLS_DTPOFF32 ||
+				kind == R_ARM_TLS_TPOFF32 || kind == R_ARM_TLS_GOTDESC || kind == R_ARM_TLS_CALL ||
+				kind == R_ARM_TLS_DESCSEQ || kind == R_ARM_THM_TLS_CALL || kind == R_ARM_TLS_GD32 ||
+				kind == R_ARM_TLS_LDM32 || kind == R_ARM_TLS_LDO32 || kind == R_ARM_TLS_IE32 ||
+				kind == R_ARM_TLS_LE32 || kind == R_ARM_TLS_LDO12 || kind == R_ARM_TLS_LE12 ||
+				kind == R_ARM_TLS_IE12GP || kind == R_ARM_THM_TLS_DESCSEQ16 ||
+				kind == R_ARM_THM_TLS_DESCSEQ32 || kind == R_ARM_TLS_GD32_FDPIC ||
+				kind == R_ARM_TLS_LDM32_FDPIC || kind == R_ARM_TLS_IE32_FDPIC
+	}
+	return false
+}
+
+// isTlsLeReloc reports whether a relocation of kind, in an object for machine, is a local-exec
+// one, which bnld links: x86-64 TPOFF32 / TPOFF64, AArch64's TLSLE kinds, arm32's TLS_LE32.
+// (arm32's TLS_LE12, an LDR's offset, which neither clang nor GNU as writes and lld does not
+// link, is not one.)
+func isTlsLeReloc(machine int, kind int) bool {
+	if machine == EM_X86_64 { return kind == R_X86_64_TPOFF32 || kind == R_X86_64_TPOFF64 }
+	if machine == EM_AARCH64 {
+		return (kind >= R_AARCH64_TLSLE_MOVW_TPREL_G2 && kind <= R_AARCH64_TLSLE_LDST64_TPREL_LO12_NC) ||
+				kind == R_AARCH64_TLSLE_LDST128_TPREL_LO12 || kind == R_AARCH64_TLSLE_LDST128_TPREL_LO12_NC
+	}
+	return machine == EM_ARM && kind == R_ARM_TLS_LE32
+}
+
+// targetIsTls reports whether the target of a reference to symbol symIdx of object o is
+// thread-local: the definition chosenDef found (found, oo, ss), or, for one nothing defines (a
+// weak reference), the reference's own type.
+func targetIsTls(t @SymbolTable, o int, symIdx int, oo int, ss int, found bool) bool {
+	if found { return t.Objs[oo].Symbols[ss].Tls }
+	return t.Objs[o].Symbols[symIdx].Tls
+}
+
+// isTlsReference reports whether sym is a reference typed thread-local: undefined, and STT_TLS.
+func isTlsReference(sym InputSymbol) bool {
+	return sym.Tls && sym.SecIndex < 0 && !sym.Abs && !sym.Common
+}
+
+// relocateTls applies relocation rel of object obj (its field at byteLoc in data) when it, its
+// target or its symbol is thread-local (tlsKind: the relocation is; tlsSym: the target is; a
+// reference typed STT_TLS otherwise): a local-exec relocation to a thread-local definition at s
+// gets s's offset from the thread pointer in template tt.  Returns "" or an error: the mix of a
+// thread-local relocation and a target that is not, or the reverse; a reference typed
+// thread-local to a definition that is not; a thread-local reference nothing defines; another
+// model's relocation; or the patcher's.
+func relocateTls(obj @InputObject, rel InputReloc, tlsKind bool, tlsSym bool, found bool, s uint64,
+		tt tlsTemplate, data @[]uint8, byteLoc int, symName *[]readonly char) @[]readonly char {
+	if !tlsKind && tlsSym {
+		return tlsRelocError("a relocation that is not thread-local", rel.Kind, symName,
+				", which is thread-local", obj.Path)
+	}
+	if !tlsKind {
+		return tlsRelocError("a thread-local (STT_TLS) reference", rel.Kind, symName,
+				", which is not thread-local", obj.Path)
+	}
+	if !tlsSym {
+		return tlsRelocError("a thread-local relocation", rel.Kind, symName,
+				", which is not thread-local", obj.Path)
+	}
+	if !found {
+		return tlsRelocError("a thread-local relocation", rel.Kind, symName, ", which nothing defines",
+				obj.Path)
+	}
+	if !isTlsLeReloc(obj.Machine, rel.Kind) {
+		return tlsRelocError("a thread-local relocation bnld does not link (only local-exec ones)",
+				rel.Kind, symName, "", obj.Path)
+	}
+	if tt.Sec < 0 { return buf.Concat("no thread-local storage is laid out for ", symName) }
+	var tp int64 = tpOffset(obj.Machine, tt, s)
+	if obj.Machine == EM_X86_64 {
+		return patchX64TlsLe(data, byteLoc, rel.Kind, rel.Addend, tp, symName, obj.Path)
+	}
+	if obj.Machine == EM_AARCH64 {
+		return patchAArch64TlsLe(data, byteLoc, rel.Kind, rel.Addend, tp, symName, obj.Path)
+	}
+	return patchArm32TlsLe(data, byteLoc, rel.Addend, tp, obj.Path)
+}
+
+// tlsRelocError returns "<what> (type <kind>) reaches <symName><why>, in <objPath>", a
+// thread-local relocation's error.
+func tlsRelocError(what *[]readonly char, kind int, symName *[]readonly char, why *[]readonly char,
+		objPath *[]readonly char) @[]readonly char {
+	var b @strings.Builder = strings.NewBuilder()
+	b.Write(what)
+	b.Write(" (type ")
+	stringutils.WriteInt64(b, cast(int64, kind))
+	b.Write(") reaches ")
+	b.Write(symName)
+	b.Write(why)
+	b.Write(", in ")
+	b.Write(objPath)
+	return buf.CopyStr(b.String())
+}
+
+// patchX64TlsLe applies an x86-64 local-exec relocation of kind at byteLoc, tp the target's
+// offset from the thread pointer: TPOFF32 tp + A in a signed 32-bit field, TPOFF64 in a 64-bit
+// one.  Returns "" or an error: the field is out of range, or tp + A does not fit TPOFF32.
+func patchX64TlsLe(data @[]uint8, byteLoc int, kind int, addend int64, tp int64,
+		symName *[]readonly char, objPath *[]readonly char) @[]readonly char {
+	var width int = 4
+	if kind == R_X86_64_TPOFF64 { width = 8 }
+	if byteLoc < 0 || byteLoc + width > len(data) {
+		return buf.Concat("relocation offset out of range in ", objPath)
+	}
+	var v int64 = tp + addend
+	if kind == R_X86_64_TPOFF64 {
+		writeU64(data, byteLoc, bit_cast(uint64, v))
+		return ""
+	}
+	return patchData(data, byteLoc, 4, v, 0 - 0x80000000, 0x7fffffff, "R_X86_64_TPOFF32", symName)
+}
+
+// patchArm32TlsLe applies an arm32 TLS_LE32 at byteLoc, tp the target's offset from the thread
+// pointer: the word tp + A, A the word in the field (REL) plus addend (0 for a REL object), not
+// checked (as lld writes it).  Returns "" or an error: the field is out of range.
+func patchArm32TlsLe(data @[]uint8, byteLoc int, addend int64, tp int64,
+		objPath *[]readonly char) @[]readonly char {
+	if byteLoc < 0 || byteLoc + 4 > len(data) {
+		return buf.Concat("relocation offset out of range in ", objPath)
+	}
+	// bnlint:allow managed-to-raw-assign - live local, read-only borrow
+	var r *[]readonly uint8 = data
+	// The field's word, sign-extended: an addend below zero is the word's two's complement.
+	var a int64 = u32(r, byteLoc)
+	if a >= 0x80000000 { a = a - 0x100000000 }
+	writeU32(data, byteLoc, tp + a + addend)
+	return ""
+}
+
+// tlsLeMovwKind returns the MOVW_PREL kind an AArch64 local-exec move-wide kind fills as, with
+// X = tp + A for S + A - P (P 0) -- the chunk, the signed range check of a checked kind, and the
+// MOVZ / MOVN choice from X's sign, as lld writes them (GNU ld keeps a MOVZ for an X below 0) --
+// or -1 for any other kind.
+func tlsLeMovwKind(kind int) int {
+	if kind == R_AARCH64_TLSLE_MOVW_TPREL_G2 { return R_AARCH64_MOVW_PREL_G2 }
+	if kind == R_AARCH64_TLSLE_MOVW_TPREL_G1 { return R_AARCH64_MOVW_PREL_G1 }
+	if kind == R_AARCH64_TLSLE_MOVW_TPREL_G1_NC { return R_AARCH64_MOVW_PREL_G1_NC }
+	if kind == R_AARCH64_TLSLE_MOVW_TPREL_G0 { return R_AARCH64_MOVW_PREL_G0 }
+	if kind == R_AARCH64_TLSLE_MOVW_TPREL_G0_NC { return R_AARCH64_MOVW_PREL_G0_NC }
+	return -1
+}
+
+// tlsLeLdstBytes returns the access size an AArch64 local-exec load / store kind scales its
+// offset by (1, 2, 4, 8 or 16), and whether the kind is a checked one (not _NC); 0 for any
+// other kind.
+func tlsLeLdstBytes(kind int) (int, bool) {
+	if kind == R_AARCH64_TLSLE_LDST8_TPREL_LO12 { return 1, true }
+	if kind == R_AARCH64_TLSLE_LDST8_TPREL_LO12_NC { return 1, false }
+	if kind == R_AARCH64_TLSLE_LDST16_TPREL_LO12 { return 2, true }
+	if kind == R_AARCH64_TLSLE_LDST16_TPREL_LO12_NC { return 2, false }
+	if kind == R_AARCH64_TLSLE_LDST32_TPREL_LO12 { return 4, true }
+	if kind == R_AARCH64_TLSLE_LDST32_TPREL_LO12_NC { return 4, false }
+	if kind == R_AARCH64_TLSLE_LDST64_TPREL_LO12 { return 8, true }
+	if kind == R_AARCH64_TLSLE_LDST64_TPREL_LO12_NC { return 8, false }
+	if kind == R_AARCH64_TLSLE_LDST128_TPREL_LO12 { return 16, true }
+	if kind == R_AARCH64_TLSLE_LDST128_TPREL_LO12_NC { return 16, false }
+	return 0, false
+}
+
+// patchAArch64TlsLe applies an AArch64 local-exec relocation of kind at byteLoc, X = tp + A the
+// target's offset from the thread pointer plus the addend (elfconst_tls.bn has each kind's
+// field and check).  The checked LO12 forms, which lld does not link, are GNU ld's: X is in
+// [0, 4096).  Returns "" or an error: the field is out of range, X is out of a checked kind's
+// range, or a load / store's offset is not a multiple of its access size.
+func patchAArch64TlsLe(data @[]uint8, byteLoc int, kind int, addend int64, tp int64,
+		symName *[]readonly char, objPath *[]readonly char) @[]readonly char {
+	if byteLoc < 0 || byteLoc + 4 > len(data) {
+		return buf.Concat("relocation offset out of range in ", objPath)
+	}
+	var x int64 = tp + addend
+	var movw int = tlsLeMovwKind(kind)
+	if movw >= 0 {
+		return patchAArch64Movw(data, byteLoc, movw, addend, bit_cast(uint64, tp), cast(uint64, 0),
+				symName)
+	}
+	if kind == R_AARCH64_TLSLE_ADD_TPREL_HI12 {
+		if x < 0 || x >= 0x1000000 {
+			return buf.Concat("R_AARCH64_TLSLE_ADD_TPREL_HI12 out of range for ", symName)
+		}
+		patch32Field(data, byteLoc, 0xfff << 10, cast(int, x >> 12), 10)
+		return ""
+	}
+	var checked bool = kind == R_AARCH64_TLSLE_ADD_TPREL_LO12
+	var size int = 1
+	if kind != R_AARCH64_TLSLE_ADD_TPREL_LO12 && kind != R_AARCH64_TLSLE_ADD_TPREL_LO12_NC {
+		size, checked = tlsLeLdstBytes(kind)
+	}
+	if size == 0 { return buf.Concat("unsupported relocation in ", objPath) }
+	if checked && (x < 0 || x >= 0x1000) {
+		return buf.Concat("thread-local lo12 offset out of range for ", symName)
+	}
+	var lo12 int = cast(int, x & 0xfff)
+	if lo12 % size != 0 { return buf.Concat("misaligned load/store lo12 target for ", symName) }
+	patch32Field(data, byteLoc, 0xfff << 10, lo12 / size, 10)
+	return ""
+}

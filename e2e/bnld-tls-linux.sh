@@ -1,0 +1,300 @@
+#!/bin/sh
+# e2e/bnld-tls-linux.sh — End-to-end proof that bnld links C `__thread` variables reached by
+# local-exec code into RUNNABLE x86-64 and aarch64 Linux executables, static and dynamic.
+# clang compiles tls.c (five thread-local variables: two initialized in .tdata, three in .tbss,
+# one aligned to 32) with -ftls-model=local-exec; check() exits 42 only if each variable starts
+# with its initial value, the aligned one is aligned, and writes read back.
+#   * static  — a freestanding program: rt.c finds the PT_TLS header through the auxiliary
+#               vector's AT_PHDR, copies the template into a block and points the thread pointer
+#               at it as the ABI places it (x86-64: the block ends at the thread pointer, whose
+#               first word points at itself; aarch64: the block follows a 16-byte control
+#               block), then calls check().
+#   * dynamic — linked against libc.so.6; ld.so sets the thread pointer up from PT_TLS before
+#               _start calls check() and passes its result to exit.
+# Each link is checked to have a PT_TLS header, whether or not the program can run here.
+#
+# Runs need a Linux environment for each arch: native on a Linux host of that arch, else via
+# Docker (debian:stable-slim) on a Linux CI lane or with BINATE_E2E_DOCKER=1 locally; otherwise
+# the run SKIPs, as do the dynamic links without the arch's libc.so.6 to read
+# (scripts/lib/linux-libc-sysroot.sh).  Without clang the whole script SKIPs.  (bnld's command
+# line has no arm32 Linux target, so arm32's local-exec relocation is covered by the link
+# package's unit tests alone.)
+#
+# Exit 0 on pass (including skips); non-zero on any failure.
+
+set -u
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+BINATE_DIR="$(dirname "$SCRIPT_DIR")"
+if [ ! -d "$BINATE_DIR/pkg" ]; then
+    echo "FAIL: not a binate repo: $BINATE_DIR" >&2
+    exit 1
+fi
+if ! command -v clang > /dev/null 2>&1; then
+    echo "SKIP: bnld thread-local storage needs clang to compile its C objects"
+    exit 0
+fi
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/binate_e2e_bnld_tls.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+# ----- build bnas + bnld from the current tree -----
+BNAS="$TMP/bnas"
+if ! "$BINATE_DIR/scripts/build-bnas.sh" -o "$BNAS" > "$TMP/build_bnas.log" 2>&1; then
+    echo "FAIL: could not build bnas" >&2
+    cat "$TMP/build_bnas.log" >&2
+    exit 1
+fi
+BNLD="$TMP/bnld"
+if ! "$BINATE_DIR/scripts/build-bnld.sh" -o "$BNLD" > "$TMP/build_bnld.log" 2>&1; then
+    echo "FAIL: could not build bnld" >&2
+    cat "$TMP/build_bnld.log" >&2
+    exit 1
+fi
+. "$BINATE_DIR/scripts/lib/linux-libc-sysroot.sh"
+
+cat > "$TMP/tls.c" <<'EOF'
+__thread int a = 42;
+__thread char b = 7;
+__thread long long c;
+__thread int d[3];
+__thread int e __attribute__((aligned(32)));
+
+/* 0 when each variable starts with its initial value, e is aligned, and writes read back. */
+int check(void) {
+    if (a != 42 || b != 7 || c != 0 || d[2] != 0 || e != 0) return 1;
+    if (((unsigned long)&e & 31) != 0) return 2;
+    a += 1;
+    c = 5;
+    d[2] = 9;
+    e = 3;
+    if (a != 43 || b != 7 || c != 5 || d[2] != 9 || e != 3) return 3;
+    return 0;
+}
+EOF
+cat > "$TMP/rt.c" <<'EOF'
+typedef unsigned long u64;
+void set_tp(u64 tp);
+int check(void);
+static unsigned char area[512] __attribute__((aligned(64)));
+
+/* cstart sets the thread pointer up from PT_TLS (sp is the initial stack: argc, argv, envp,
+   the auxiliary vector) and returns 42 when check() passes. */
+int cstart(u64 *sp) {
+    u64 *p = sp + 1 + sp[0] + 1;
+    while (*p) p++;
+    p++;
+    u64 phdr = 0, phnum = 0;
+    for (; p[0]; p += 2) {
+        if (p[0] == 3) phdr = p[1];
+        if (p[0] == 5) phnum = p[1];
+    }
+    u64 vaddr = 0, filesz = 0, memsz = 0, align = 0;
+    for (u64 i = 0; i < phnum; i++) {
+        volatile u64 *ph = (volatile u64 *)(phdr + 56 * i);
+        if ((ph[0] & 0xffffffff) != 7) continue;
+        vaddr = ph[2];
+        filesz = ph[4];
+        memsz = ph[5];
+        align = ph[6];
+    }
+    if (align == 0 || align > 64) return 10;
+    volatile unsigned char *blk = area;
+#if defined(__x86_64__)
+    u64 tp = (u64)area + ((memsz + align - 1) & ~(align - 1));
+    *(volatile u64 *)tp = tp; /* %fs:0 reads the thread pointer itself */
+#else
+    u64 tp = (u64)area;
+    blk = area + ((16 + align - 1) & ~(align - 1));
+#endif
+    volatile unsigned char *src = (volatile unsigned char *)vaddr;
+    for (u64 i = 0; i < memsz; i++) blk[i] = i < filesz ? src[i] : 0;
+    set_tp(tp);
+    int r = check();
+    return r == 0 ? 42 : r;
+}
+EOF
+
+# has_pt_tls <path>: whether the ELF64 file has a PT_TLS (7) program header.
+has_pt_tls() {
+    _phoff="$(od -An -tu8 -j32 -N8 "$1" | tr -d ' ')"
+    _phnum="$(od -An -tu2 -j56 -N2 "$1" | tr -d ' ')"
+    _i=0
+    while [ "$_i" -lt "$_phnum" ]; do
+        _t="$(od -An -tu4 -j$((_phoff + _i * 56)) -N4 "$1" | tr -d ' ')"
+        [ "$_t" = 7 ] && return 0
+        _i=$((_i + 1))
+    done
+    return 1
+}
+
+# cc_obj <arch-triple> <name>: compile $TMP/<name>.c for the triple to $TMP/<name>-<triple>.o.
+cc_obj() {
+    if ! clang -c -O1 -fno-pic -ftls-model=local-exec -ffreestanding -fno-builtin \
+            -fno-stack-protector -fno-asynchronous-unwind-tables -target "$1" \
+            -o "$TMP/$2-$1.o" "$TMP/$2.c" > "$TMP/$2-$1.cc.log" 2>&1; then
+        echo "FAIL: clang could not compile $2.c for $1" >&2
+        cat "$TMP/$2-$1.cc.log" >&2
+        exit 1
+    fi
+}
+
+# asm_obj <bnas-target> <name>: assemble stdin with bnas to $TMP/<name>.o.
+asm_obj() {
+    cat > "$TMP/$2.s"
+    if ! "$BNAS" -target "$1" -o "$TMP/$2.o" "$TMP/$2.s" > "$TMP/$2.asm.log" 2>&1; then
+        echo "FAIL: bnas could not assemble $2" >&2
+        cat "$TMP/$2.asm.log" >&2
+        exit 1
+    fi
+}
+
+# link_exe <name> <bnld args...>: link with bnld to $TMP/<name>, which must have a PT_TLS header.
+link_exe() {
+    _name="$1"
+    shift
+    if ! "$BNLD" -o "$TMP/$_name" "$@" > "$TMP/$_name.link.log" 2>&1; then
+        echo "FAIL: bnld could not link $_name" >&2
+        cat "$TMP/$_name.link.log" >&2
+        exit 1
+    fi
+    if ! has_pt_tls "$TMP/$_name"; then
+        echo "FAIL: $_name has no PT_TLS header" >&2
+        exit 1
+    fi
+}
+
+# can_run <arch> <platform> <loader>: sets RUN_KIND to native (a Linux host of uname -m arch,
+# or one with the arch's dynamic loader), docker (where Docker may be used and runs the
+# platform) or "" (the runs SKIP).
+can_run() {
+    RUN_KIND=""
+    if [ "$(uname -s)" = Linux ] && { [ "$(uname -m)" = "$1" ] || [ -e "$3" ]; }; then
+        RUN_KIND=native
+        return
+    fi
+    _want=0
+    if [ -n "${CI:-}" ] && [ "$(uname -s)" = Linux ]; then _want=1; fi
+    if [ "${BINATE_E2E_DOCKER:-0}" = 1 ]; then _want=1; fi
+    if [ "$_want" = 1 ] && command -v docker > /dev/null 2>&1 && docker info > /dev/null 2>&1 \
+            && docker run --rm --platform "$2" debian:stable-slim true > /dev/null 2>&1; then
+        RUN_KIND=docker
+    fi
+}
+
+# run_check <name> <platform>: run $TMP/<name> (RUN_KIND), which must exit 42.  A Docker
+# daemon (125) or mount (127) error is the environment's, and SKIPs.
+run_check() {
+    if [ -z "$RUN_KIND" ]; then
+        echo "SKIP: running $1 needs a Linux host of its arch, or BINATE_E2E_DOCKER=1 for Docker"
+        return
+    fi
+    if [ "$RUN_KIND" = native ]; then
+        "$TMP/$1" > /dev/null
+        _code=$?
+    else
+        docker run --rm --platform "$2" -v "$TMP:/w" debian:stable-slim "/w/$1" > /dev/null
+        _code=$?
+        case "$_code" in
+            125 | 127) echo "SKIP: Docker could not run $1 (exit $_code)"; return ;;
+        esac
+    fi
+    if [ "$_code" != 42 ]; then
+        echo "FAIL: $1 exited $_code, not 42 (1: an initial value, 2: alignment, 3: a write," \
+                "10: no PT_TLS)" >&2
+        exit 1
+    fi
+    echo "PASS: $1 runs (its thread-local variables start right, aligned, and keep writes)"
+}
+
+# ----- x86-64 -----
+cc_obj x86_64-linux-gnu tls
+cc_obj x86_64-linux-gnu rt
+asm_obj linux-x64 start_x64 <<'EOF'
+.section text
+.global _start
+.global cstart
+.global set_tp
+_start:
+	mov rdi, rsp
+	and rsp, -16
+	call cstart
+	mov edi, eax
+	mov eax, 60
+	syscall
+set_tp:
+	mov rsi, rdi
+	mov edi, 0x1002
+	mov eax, 158
+	syscall
+	ret
+EOF
+asm_obj linux-x64 dynstart_x64 <<'EOF'
+.section text
+.global _start
+.global check
+.global exit
+_start:
+	and rsp, -16
+	call check
+	mov edi, 42
+	test eax, eax
+	cmovne edi, eax
+	call exit
+EOF
+link_exe tls_static_x64 -target linux-x64 "$TMP/start_x64.o" "$TMP/rt-x86_64-linux-gnu.o" \
+        "$TMP/tls-x86_64-linux-gnu.o"
+echo "PASS: tls_static_x64 links to a static x86-64 ELF with a PT_TLS header"
+can_run x86_64 linux/amd64 /lib64/ld-linux-x86-64.so.2
+run_check tls_static_x64 linux/amd64
+if SYSROOT="$(linux_libc_sysroot x86_64 "$TMP/sysroot_x64")"; then
+    link_exe tls_dyn_x64 -target linux-x64 -dynamic --sysroot "$SYSROOT" "$TMP/dynstart_x64.o" \
+            "$TMP/tls-x86_64-linux-gnu.o"
+    echo "PASS: tls_dyn_x64 links to a dynamic x86-64 ELF with a PT_TLS header"
+    run_check tls_dyn_x64 linux/amd64
+else
+    echo "SKIP: tls_dyn_x64 needs an x86-64 libc.so.6 to read (an x86-64 Linux host, or Docker)"
+fi
+
+# ----- aarch64 -----
+cc_obj aarch64-linux-gnu tls
+cc_obj aarch64-linux-gnu rt
+asm_obj linux-aarch64 start_a64 <<'EOF'
+.section text
+.global _start
+.global cstart
+.global set_tp
+_start:
+	mov x0, sp
+	bl cstart
+	mov x8, #93
+	svc #0
+set_tp:
+	msr tpidr_el0, x0
+	ret
+EOF
+asm_obj linux-aarch64 dynstart_a64 <<'EOF'
+.section text
+.global _start
+.global check
+.global exit
+_start:
+	bl check
+	mov w1, #42
+	cmp w0, #0
+	csel w0, w1, w0, eq
+	bl exit
+EOF
+link_exe tls_static_a64 -target linux-aarch64 "$TMP/start_a64.o" "$TMP/rt-aarch64-linux-gnu.o" \
+        "$TMP/tls-aarch64-linux-gnu.o"
+echo "PASS: tls_static_a64 links to a static aarch64 ELF with a PT_TLS header"
+can_run aarch64 linux/arm64 /lib/ld-linux-aarch64.so.1
+run_check tls_static_a64 linux/arm64
+if SYSROOT="$(linux_libc_sysroot aarch64 "$TMP/sysroot_a64")"; then
+    link_exe tls_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" "$TMP/dynstart_a64.o" \
+            "$TMP/tls-aarch64-linux-gnu.o"
+    echo "PASS: tls_dyn_a64 links to a dynamic aarch64 ELF with a PT_TLS header"
+    run_check tls_dyn_a64 linux/arm64
+else
+    echo "SKIP: tls_dyn_a64 needs an aarch64 libc.so.6 to read (an aarch64 Linux host, or Docker)"
+fi
+exit 0

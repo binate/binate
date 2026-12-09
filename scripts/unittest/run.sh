@@ -26,6 +26,17 @@
 #   e.g. scripts/unittest/pkg-vm.xfail.builder-comp-comp-int
 #   Contents are the reason for the expected failure.
 #
+# Per-test filter: --run <substr> runs only the Test* functions whose names contain it,
+# in every mode (bni --test --run, or the compiled test runner's --run); a substring no
+# test matches fails the run.
+#
+# Environment:
+#   UNIT_MAX_SECONDS  Fail a package, killing its run, when it runs longer than this many
+#                     seconds (a batch of the double-VM lane counts as one run)
+#   UNIT_MAX_RSS_MB   Fail a package, killing its run, when one of its processes -- the
+#                     compiler, the test binary, bni -- holds more than this many MB resident
+#                     (both looked at once a second, scripts/lib/proc-guard.sh; unset, no limit)
+#
 # Per-test skip (bni-based runners only):
 #   scripts/unittest/<pkg-with-slashes-replaced-by-dashes>.skip.<mode>
 #   e.g. scripts/unittest/pkg-codegen.skip.builder-comp-int-int
@@ -38,11 +49,22 @@ QUIET=0
 CHECK_XPASS=0
 SHARD_IDX=0
 SHARD_COUNT=0
+RUN_FILTER=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -v|--verbose) VERBOSE=1; shift ;;
         -q|--quiet)   QUIET=1; shift ;;
         --check-xpass) CHECK_XPASS=1; shift ;;
+        --run)
+            # A name substring, passed on as one word: it holds no space, and no
+            # character a shell expanding it would read as a pattern.
+            case "${2:-}" in
+                "" | *[[:space:]]* | *[*?[]*)
+                    echo "--run takes a test name substring with no spaces or * ? [" >&2
+                    exit 2 ;;
+            esac
+            RUN_FILTER="$2"
+            shift 2 ;;
         --shard)
             # Expect `i/n` (1-based shard index out of count).
             if [ -z "$2" ]; then
@@ -73,11 +95,17 @@ while [ $# -gt 0 ]; do
         *)            break ;;
     esac
 done
-export VERBOSE QUIET CHECK_XPASS SHARD_IDX SHARD_COUNT
+# An xfailed package whose failing tests --run leaves out would pass, and read as a
+# stale xfail.
+if [ -n "$RUN_FILTER" ] && [ "$CHECK_XPASS" -eq 1 ]; then
+    echo "--run and --check-xpass do not go together" >&2
+    exit 2
+fi
+export VERBOSE QUIET CHECK_XPASS SHARD_IDX SHARD_COUNT RUN_FILTER
 
 MODE="$1"
 if [ -z "$MODE" ]; then
-    echo "Usage: $0 [-v|-q] [--shard i/n] <mode> [filter...]"
+    echo "Usage: $0 [-v|-q] [--shard i/n] [--run substr] <mode> [filter...]"
     echo ""
     echo "Runs unit tests for all packages (or filtered packages) using"
     echo "the specified backend mode."
@@ -90,6 +118,7 @@ if [ -z "$MODE" ]; then
     echo "  --shard i/n     Run only this shard's packages (1-based: shard"
     echo "                  i of n, by 0-based position in the discovered"
     echo "                  package list modulo n)"
+    echo "  --run substr    Run only the Test* functions whose names contain substr"
     echo "  (default)       Show pass/fail per package, failures in detail"
     echo ""
     echo "Filters select packages by substring match (e.g. 'ir' matches"
@@ -101,6 +130,11 @@ if [ -z "$MODE" ]; then
     echo "  $0 basic                      Run builder-comp, builder-comp-int"
     echo "  $0 builder-comp,builder-comp-comp   Run all tests in two modes"
     echo "  $0 builder-comp ir codegen       Run pkg/binate/ir and pkg/binate/codegen tests"
+    echo "  $0 --run TestFoo builder-comp vm Run pkg/binate/vm's tests whose names"
+    echo "                                   contain TestFoo"
+    echo ""
+    echo "Environment: UNIT_MAX_SECONDS / UNIT_MAX_RSS_MB fail a package, killing"
+    echo "its run, past that many seconds / MB resident in one process (unset, no limit)."
     echo ""
     echo "Modes:"
     for r in "$(dirname "$0")"/runners/*.sh; do
@@ -161,6 +195,7 @@ MODES="$(expand_set "$MODE" 2>/dev/null)" || {
         [ "$CHECK_XPASS" -eq 1 ] && flags="$flags --check-xpass"
         [ "$SHARD_COUNT" -gt 0 ] && \
             flags="$flags --shard $SHARD_IDX/$SHARD_COUNT"
+        [ -n "$RUN_FILTER" ] && flags="$flags --run $RUN_FILTER"
         "$0" $flags "$m" "$@"
         rc=$?
         if [ $rc -ne 0 ]; then overall_exit=$rc; fi
@@ -194,11 +229,42 @@ if [ ! -f "$RUNNER" ]; then
 fi
 . "$RUNNER"
 
+# The per-package budgets, if any: a run that breaks one is killed and fails, its
+# reason in GUARD_REPORT.
+. "$BINATE_DIR/scripts/lib/proc-guard.sh"
+if ! guard_budget_ok "${UNIT_MAX_RSS_MB:-}" || ! guard_budget_ok "${UNIT_MAX_SECONDS:-}"; then
+    echo "error: UNIT_MAX_RSS_MB and UNIT_MAX_SECONDS take a whole number (MB, seconds)" >&2
+    exit 2
+fi
+GUARD_MAX_RSS_MB="${UNIT_MAX_RSS_MB:-}"
+GUARD_MAX_SECONDS="${UNIT_MAX_SECONDS:-}"
+GUARD_REPORT=""
+
+# guard_reason prints why the guard killed the last run, or nothing.
+guard_reason() {
+    if [ -n "$GUARD_REPORT" ]; then cat "$GUARD_REPORT"; fi
+}
+
+# guard_pkg_run runs a package's (or a batch's) tests through guard_run.  Under a
+# budget it gives them a TMPDIR of their own, removed after: a run the guard kills
+# leaves the build directory its runner removes only on returning.
+guard_pkg_run() {
+    if [ -z "$GUARD_REPORT" ]; then "$@"; return $?; fi
+    _g_tmp="$(mktemp -d "${TMPDIR:-/tmp}/binate_unit_run_XXXXXX")" || return 2
+    ( TMPDIR="$_g_tmp"; export TMPDIR; guard_run "$@" )
+    _g_rc=$?
+    case "$_g_tmp" in */binate_unit_run_*) rm -rf "$_g_tmp" ;; esac
+    return $_g_rc
+}
+
 # Run setup
 runner_setup
 
 # Ensure cleanup runs on exit
-trap 'runner_cleanup' EXIT
+trap 'runner_cleanup; [ -n "$GUARD_REPORT" ] && rm -f "$GUARD_REPORT"' EXIT
+if [ -n "$GUARD_MAX_RSS_MB$GUARD_MAX_SECONDS" ]; then
+    GUARD_REPORT="$(mktemp "${TMPDIR:-/tmp}/binate_unit_guard_XXXXXX")"
+fi
 
 # Discover all packages with _test.bn files
 PACKAGES=""
@@ -239,6 +305,7 @@ done
 passed=0
 failed=0
 xfailed=0
+run_matched=0
 skipped=0
 pkgskipped=0
 failures=""
@@ -595,8 +662,15 @@ $(intint_cost "$INTINT_LIGHT_COST" "$pkg") $pkg|$b_pkg_skips"
     # Run tests with timing
     start_time=$(date +%s)
     if [ "$VERBOSE" -eq 1 ]; then echo "STARTING: $pkg"; fi
-    output=$(runner_test "$pkg" 2>&1)
+    output=$(guard_pkg_run runner_test "$pkg" 2>&1)
     rc=$?
+    killed=$(guard_reason)
+    if [ -n "$RUN_FILTER" ] && printf '%s\n' "$output" | grep -Eq '[1-9][0-9]* (passed|tests)'; then
+        run_matched=1
+    fi
+    if [ -n "$killed" ]; then
+        output="$(printf '%s\nkilled: over its %s' "$output" "$killed")"
+    fi
     end_time=$(date +%s)
     elapsed=$((end_time - start_time))
 
@@ -688,11 +762,20 @@ if [ "$BATCH_MODE" -eq 1 ] && { [ -n "$BATCH_LIGHT_PKGS" ] || [ -n "$BATCH_PART_
     : > "$b_tmp"
     # emit_batch runs one batch, appending its output to $b_tmp; streams live to
     # stdout when verbose (CI passes -v), else silent-to-file.
+    # A batch the guard kills ends with its reason and counts as a failure of its own
+    # (b_kills): its packages may all have printed their results before the kill, or
+    # another part of a package split into parts may have printed the one result.
+    b_kills=0
     emit_batch() {
         if [ "$VERBOSE" -eq 1 ]; then
-            runner_test_batch "$1" "$2" "$3" "$4" "$5" 2>&1 | tee -a "$b_tmp"
+            guard_pkg_run runner_test_batch "$1" "$2" "$3" "$4" "$5" 2>&1 | tee -a "$b_tmp"
         else
-            runner_test_batch "$1" "$2" "$3" "$4" "$5" >> "$b_tmp" 2>&1
+            guard_pkg_run runner_test_batch "$1" "$2" "$3" "$4" "$5" >> "$b_tmp" 2>&1
+        fi
+        b_killed=$(guard_reason)
+        if [ -n "$b_killed" ]; then
+            echo "killed: over its $b_killed" | tee -a "$b_tmp"
+            b_kills=$((b_kills + 1))
         fi
     }
     b_start=$(date +%s)
@@ -741,8 +824,15 @@ if [ "$BATCH_MODE" -eq 1 ] && { [ -n "$BATCH_LIGHT_PKGS" ] || [ -n "$BATCH_PART_
     # Non-verbose runs did not stream the output; on failure surface its tail so
     # the batch abort / failing package is diagnosable.  (Verbose already streamed
     # everything via tee.)
+    if [ "$b_kills" -gt 0 ]; then
+        failed=$((failed + b_kills))
+        failures="$failures batch(killed)"
+    fi
     if [ "$failed" -gt 0 ] && [ "$QUIET" -eq 0 ] && [ "$VERBOSE" -eq 0 ]; then
         tail -20 "$b_tmp" | sed 's/^/  /'
+    fi
+    if [ -n "$RUN_FILTER" ] && grep -Eq '[1-9][0-9]* (passed|tests)' "$b_tmp"; then
+        run_matched=1
     fi
     rm -f "$b_tmp"
 fi
@@ -758,5 +848,9 @@ fi
 echo "=== Summary ($MODE)$shard_suffix: $passed passed, $failed failed, $xfailed xfail, $skipped skipped, $pkgskipped pkg-skipped ==="
 if [ $failed -gt 0 ]; then
     echo "Failures:$failures"
+    exit 1
+fi
+if [ -n "$RUN_FILTER" ] && [ "$run_matched" -eq 0 ]; then
+    echo "No test matched --run $RUN_FILTER"
     exit 1
 fi

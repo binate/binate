@@ -39,6 +39,17 @@ Mode sets are defined in `scripts/modesets/` (one file per set, one mode per lin
 
 Optional arguments filter packages by substring match (e.g. `ir` matches `pkg/binate/ir`). Multiple filters are OR'd.
 
+`--run <substr>` runs only the `Test*` functions whose names contain `substr`, in every mode
+(`./scripts/unittest/run.sh --run TestFoo builder-comp vm`).  A substring no test matches fails
+the run, and `--run` does not go with `--check-xpass`.
+
+### Budgets
+
+`UNIT_MAX_SECONDS` and `UNIT_MAX_RSS_MB`, when set, fail a package whose run (its compile and
+its tests) takes longer than that many seconds, or has a process holding more than that many MB
+resident, killing the run (`scripts/lib/proc-guard.sh`; a batch of the double-VM lane counts as
+one run).  Unset, a package runs unwatched.
+
 ## Test Convention
 
 - Test files: `*_test.bn` in the package directory

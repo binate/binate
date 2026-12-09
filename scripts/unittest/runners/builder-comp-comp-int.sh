@@ -8,11 +8,12 @@ runner_test() {
     pkg="$1"
     _I="$("$BINATE_DIR/scripts/binate-paths.sh" --iface --base "$BINATE_DIR")"
     _L="$("$BINATE_DIR/scripts/binate-paths.sh" --impl --base "$BINATE_DIR")"
-    # SKIP_FILTER (per-test .skip) and TEST_SHARD_* (per-test .split sharding) are
-    # set by run.sh; both are forwarded to bni --test as extra flags (word-split
-    # intended — they carry no spaces).
+    # SKIP_FILTER (per-test .skip), RUN_FILTER (run.sh --run) and TEST_SHARD_*
+    # (per-test .split sharding) are set by run.sh; each is forwarded to bni --test
+    # as extra flags (word-split intended — they carry no spaces).
     extra=""
     [ -n "$SKIP_FILTER" ] && extra="$extra --skip $SKIP_FILTER"
+    [ -n "$RUN_FILTER" ] && extra="$extra --run $RUN_FILTER"
     [ -n "$TEST_SHARD_COUNT" ] && extra="$extra --shard-index $TEST_SHARD_IDX --shard-count $TEST_SHARD_COUNT"
     # shellcheck disable=SC2086
     "$COMPILED_INTERP" --test "$pkg" $extra -I "$_I" -L "$_L"

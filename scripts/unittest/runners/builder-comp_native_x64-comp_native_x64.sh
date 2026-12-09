@@ -59,10 +59,10 @@ runner_test() {
         return 1
     fi
     if host_is_x86_64; then
-        "$testbin" 2>&1
+        "$testbin" ${RUN_FILTER:+--run "$RUN_FILTER"} 2>&1
         rc=$?
     elif [ -n "$QEMU_X86_64" ]; then
-        "$QEMU_X86_64" "$testbin" 2>&1
+        "$QEMU_X86_64" "$testbin" ${RUN_FILTER:+--run "$RUN_FILTER"} 2>&1
         rc=$?
     else
         echo "RUN_SKIPPED: no qemu-x86_64 and host is not x86_64"

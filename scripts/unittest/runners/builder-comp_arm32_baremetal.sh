@@ -73,24 +73,27 @@ runner_test() {
         rm -rf "$bdir"
         return 1
     fi
-    # Forward run.sh's per-test skip / shard filters to the compiled runner via the
-    # QEMU command line: the `virt` machine exposes `-append` through semihosting
+    # Forward run.sh's per-test skip / run / shard filters to the compiled runner via
+    # the QEMU command line: the `virt` machine exposes `-append` through semihosting
     # SYS_GET_CMDLINE, which pkg/builtins/startup installs as os.Args(), so the
-    # generated runner honors --skip / --shard-index / --shard-count exactly as
-    # cmd/bni --test does (SKIP_FILTER / TEST_SHARD_* are set by run.sh from the
-    # <pkg>.skip.<mode> / <pkg>.split.<mode> markers).
+    # generated runner honors --skip / --run / --shard-index / --shard-count exactly
+    # as cmd/bni --test does (SKIP_FILTER / TEST_SHARD_* are set by run.sh from the
+    # <pkg>.skip.<mode> / <pkg>.split.<mode> markers, RUN_FILTER from its --run).
+    # QEMU reads no input: -nographic puts a terminal on stdin into raw mode, which a
+    # QEMU killed by run.sh's budget (UNIT_MAX_SECONDS) would leave that way.
     append=""
     [ -n "$SKIP_FILTER" ] && append="$append --skip $SKIP_FILTER"
+    [ -n "$RUN_FILTER" ] && append="$append --run $RUN_FILTER"
     [ -n "$TEST_SHARD_COUNT" ] && \
         append="$append --shard-index $TEST_SHARD_IDX --shard-count $TEST_SHARD_COUNT"
     if [ -n "$append" ]; then
         "$QEMU_SYSTEM_ARM" -M virt -cpu cortex-a15 -m 512M \
             -nographic -semihosting -no-reboot \
-            -kernel "$testbin" -append "$append" 2>&1
+            -kernel "$testbin" -append "$append" 2>&1 < /dev/null
     else
         "$QEMU_SYSTEM_ARM" -M virt -cpu cortex-a15 -m 512M \
             -nographic -semihosting -no-reboot \
-            -kernel "$testbin" 2>&1
+            -kernel "$testbin" 2>&1 < /dev/null
     fi
     rc=$?
     rm -rf "$bdir"

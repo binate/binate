@@ -47,7 +47,7 @@ runner_test() {
         return 1
     fi
     # Direct exec — Rosetta runs the x86-64 Mach-O transparently.
-    "$testbin" 2>&1
+    "$testbin" ${RUN_FILTER:+--run "$RUN_FILTER"} 2>&1
     rc=$?
     rm -rf "$bdir"
     return $rc

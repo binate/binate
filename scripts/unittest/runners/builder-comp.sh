@@ -18,7 +18,7 @@ runner_test() {
         rm -rf "$bdir"
         return 1
     fi
-    "$testbin" 2>&1
+    "$testbin" ${RUN_FILTER:+--run "$RUN_FILTER"} 2>&1
     rc=$?
     rm -rf "$bdir"
     return $rc

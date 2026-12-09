@@ -51,10 +51,11 @@ runner_test() {
         return 1
     fi
     # Forward run.sh's per-test skip filter (SKIP_FILTER, from the
-    # <pkg>.skip.<mode> marker) to the compiled runner, which honors
-    # --skip as cmd/bni --test does.
+    # <pkg>.skip.<mode> marker) and its --run filter (RUN_FILTER) to the
+    # compiled runner, which honors --skip and --run as cmd/bni --test does.
     set --
     [ -n "$SKIP_FILTER" ] && set -- --skip "$SKIP_FILTER"
+    [ -n "$RUN_FILTER" ] && set -- "$@" --run "$RUN_FILTER"
     # QEMU_LD_PREFIX points qemu-user at the cross-toolchain's
     # sysroot so it can find the ARM dynamic linker
     # (`/lib/ld-linux-armhf.so.3` from the binary's perspective →

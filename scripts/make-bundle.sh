@@ -147,12 +147,20 @@ echo
 echo "==> building binaries"
 # $BUILD_TARGET_OPT is empty for a host build (unchanged) or `--target <key>`
 # for a cross build; unquoted so it word-splits into two args (or none).
+# One host gen2 compiles the other tools (each build script would otherwise build
+# its own): a host bundle's bnc is one; a cross bundle builds one beside the bundle.
 "$SCRIPT_DIR/build-bnc.sh"    -o "$dest/bin/bnc"    $BUILD_TARGET_OPT
-"$SCRIPT_DIR/build-bni.sh"    -o "$dest/bin/bni"    $BUILD_TARGET_OPT
-"$SCRIPT_DIR/build-bnas.sh"   -o "$dest/bin/bnas"   $BUILD_TARGET_OPT
-"$SCRIPT_DIR/build-bnlint.sh" -o "$dest/bin/bnlint" $BUILD_TARGET_OPT
-"$SCRIPT_DIR/build-bnfmt.sh"  -o "$dest/bin/bnfmt"  $BUILD_TARGET_OPT
-"$SCRIPT_DIR/build-bnld.sh"   -o "$dest/bin/bnld"   $BUILD_TARGET_OPT
+if [ -z "$BUILD_TARGET_OPT" ]; then
+    GEN2_BNC="$dest/bin/bnc"
+else
+    GEN2_BNC="$STAGE/gen2-bnc"
+    "$SCRIPT_DIR/build-bnc.sh" -o "$GEN2_BNC"
+fi
+"$SCRIPT_DIR/build-bni.sh"    --bnc "$GEN2_BNC" -o "$dest/bin/bni"    $BUILD_TARGET_OPT
+"$SCRIPT_DIR/build-bnas.sh"   --bnc "$GEN2_BNC" -o "$dest/bin/bnas"   $BUILD_TARGET_OPT
+"$SCRIPT_DIR/build-bnlint.sh" --bnc "$GEN2_BNC" -o "$dest/bin/bnlint" $BUILD_TARGET_OPT
+"$SCRIPT_DIR/build-bnfmt.sh"  --bnc "$GEN2_BNC" -o "$dest/bin/bnfmt"  $BUILD_TARGET_OPT
+"$SCRIPT_DIR/build-bnld.sh"   --bnc "$GEN2_BNC" -o "$dest/bin/bnld"   $BUILD_TARGET_OPT
 for b in bnc bni bnas bnlint bnfmt bnld; do
     test -x "$dest/bin/$b" || { echo "make-bundle: missing binary: $b" >&2; exit 1; }
 done

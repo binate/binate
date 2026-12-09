@@ -124,7 +124,7 @@ fi
 #       extra object linked in (bnld classifies it as an object, not a shared library). -----
 if [ -n "$X64_SYSROOT" ]; then
     BNAS="$TMP/bnas"
-    if ! "$BINATE_DIR/scripts/build-bnas.sh" -o "$BNAS" > "$TMP/build_bnas.log" 2>&1; then
+    if ! "$BINATE_DIR/scripts/build-bnas.sh" --bnc "$BNC" -o "$BNAS" > "$TMP/build_bnas.log" 2>&1; then
         echo "FAIL: could not build bnas" >&2; cat "$TMP/build_bnas.log" >&2; exit 1
     fi
     cat > "$TMP/extra.s" <<'AS'

@@ -16,6 +16,10 @@
 #   ./scripts/build-bnfmt.sh -o <path> --debug # -O0 -g (slower, debuggable)
 #   ./scripts/build-bnfmt.sh -h                # help
 #
+# --bnc <path> compiles the tool with that bnc -- a host gen2 that build-bnc.sh built
+# from this tree -- instead of building gen2 again, so a caller building several
+# tools builds gen2 once.  A relative path is taken from the current directory.
+#
 # --target <key> cross-compiles the tool (gen2 stays host and cross-emits) for a
 # bnc --target key (e.g. aarch64-linux, x86_64-darwin); omitted builds host arch.
 #
@@ -32,6 +36,8 @@ BINATE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT=""
 DEBUG=0
 TARGET=""
+GIVEN_BNC=""
+BNC_GIVEN=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -51,6 +57,16 @@ while [ $# -gt 0 ]; do
             TARGET="${1#--target=}"
             shift
             ;;
+        --bnc)
+            GIVEN_BNC="$2"
+            BNC_GIVEN=1
+            shift 2
+            ;;
+        --bnc=*)
+            GIVEN_BNC="${1#--bnc=}"
+            BNC_GIVEN=1
+            shift
+            ;;
         -h|--help)
             sed -n '2,/^$/p' "$0" | sed 's/^# \?//'
             exit 0
@@ -68,6 +84,18 @@ if [ -z "$OUT" ]; then
     echo "  usage: $0 -o <path> [--debug]" >&2
     echo "  try:   $0 --help" >&2
     exit 1
+fi
+if [ "$BNC_GIVEN" = 1 ]; then
+    # An absolute path, so the compile below never looks the name up on PATH.
+    case "$GIVEN_BNC" in
+        "") echo "ERROR: --bnc needs a path" >&2; exit 1 ;;
+        /*) ;;
+        *) GIVEN_BNC="$(pwd)/$GIVEN_BNC" ;;
+    esac
+    if [ ! -f "$GIVEN_BNC" ] || [ ! -x "$GIVEN_BNC" ]; then
+        echo "ERROR: --bnc $GIVEN_BNC is not an executable file" >&2
+        exit 1
+    fi
 fi
 
 BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/binate_build_XXXXXX")"
@@ -96,9 +124,15 @@ echo
 # from-tree-bnc / tree-stdlib pairing clean (see scripts/lib/build-compilers.sh)
 # and lets the tool build pick up the tree's own codegen improvements/fixes.
 # gen2 is always a host binary; --target applies only to the tool compile below.
-GEN2_BNC="$BUILD_DIR/gen2-bnc"
-echo "  Building gen2 (BUILDER → gen1 → gen2) ..."
-"$SCRIPT_DIR/build-bnc.sh" -o "$GEN2_BNC" >&2
+# --bnc names a gen2 the caller built already.
+if [ "$BNC_GIVEN" = 1 ]; then
+    GEN2_BNC="$GIVEN_BNC"
+    echo "  Using gen2 $GEN2_BNC"
+else
+    GEN2_BNC="$BUILD_DIR/gen2-bnc"
+    echo "  Building gen2 (BUILDER → gen1 → gen2) ..."
+    "$SCRIPT_DIR/build-bnc.sh" -o "$GEN2_BNC" >&2
+fi
 
 echo "  Compiling bnfmt with gen2 ..."
 # --target: gen2 (host) cross-EMITS the tool for a non-host target — the key drives

@@ -22,9 +22,9 @@
 # the aarch64 GOT relaxation on real clang output.  clang is used only to compile;
 # the LINK is always bnld, never ld.
 #
-# COST/POLICY: this is the heaviest bnld e2e — it builds bnc (the others build
-# only bnas+bnld).  Its unique value is proving bnld links REAL bnc output and the
-# result RUNS, which is only realizable on a native x86-64 Linux host (no
+# COST/POLICY: it builds bnc, bnas and bnld (one gen2, as each bnld e2e builds) and
+# links real programs with them.  Its unique value is proving bnld links REAL bnc
+# output and the result RUNS, which is only realizable on a native x86-64 Linux host (no
 # Docker/qemu — those are too heavyweight).  So the whole body runs ONLY there;
 # on any other host it SKIPs early, before building anything.  bnld's linking is
 # already exercised on the other lanes by bnld-linux.sh, so nothing is lost.  (A
@@ -53,18 +53,20 @@ trap 'rm -rf "$TMP"' EXIT
 OBJ="$TMP/obj"
 mkdir -p "$OBJ"
 
-# ----- build bnc + bnas + bnld from the current tree -----
+# ----- build bnc + bnas + bnld from the current tree (bnas and bnld with that bnc,
+# a gen2, rather than each building its own) -----
 build_tool() {
     _name="$1"
-    if ! "$BINATE_DIR/scripts/build-$_name.sh" -o "$TMP/$_name" > "$TMP/build_$_name.log" 2>&1; then
+    shift
+    if ! "$BINATE_DIR/scripts/build-$_name.sh" "$@" -o "$TMP/$_name" > "$TMP/build_$_name.log" 2>&1; then
         echo "FAIL: could not build $_name" >&2
         cat "$TMP/build_$_name.log" >&2
         exit 1
     fi
 }
 build_tool bnc
-build_tool bnas
-build_tool bnld
+build_tool bnas --bnc "$TMP/bnc"
+build_tool bnld --bnc "$TMP/bnc"
 BNC="$TMP/bnc"
 BNAS="$TMP/bnas"
 BNLD="$TMP/bnld"

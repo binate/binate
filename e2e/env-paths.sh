@@ -94,17 +94,21 @@ BNC_BIN="$TMP/bnc"
 BNI_BIN="$TMP/bni"
 BNLINT_BIN="$TMP/bnlint"
 build_log="$TMP/build.log"
-build_tool() { # script out
-    if ! "$BINATE_DIR/scripts/$1" -o "$2" >>"$build_log" 2>&1; then
-        fail "build:$1" "see build log below"
+build_tool() { # script out [args]: bni and bnlint are compiled with the bnc built first (a gen2)
+    _script="$1"
+    _out="$2"
+    shift 2
+    if ! "$BINATE_DIR/scripts/$_script" "$@" -o "$_out" >>"$build_log" 2>&1; then
+        fail "build:$_script" "see build log below"
         cat "$build_log" >&2
         return 1
     fi
     return 0
 }
 build_tool build-bnc.sh   "$BNC_BIN"   || { echo "=== aborting: bnc build failed ==="; exit 1; }
-build_tool build-bni.sh   "$BNI_BIN"   || { echo "=== aborting: bni build failed ==="; exit 1; }
-build_tool build-bnlint.sh "$BNLINT_BIN" || { echo "=== aborting: bnlint build failed ==="; exit 1; }
+build_tool build-bni.sh   "$BNI_BIN" --bnc "$BNC_BIN" || { echo "=== aborting: bni build failed ==="; exit 1; }
+build_tool build-bnlint.sh "$BNLINT_BIN" --bnc "$BNC_BIN" ||
+    { echo "=== aborting: bnlint build failed ==="; exit 1; }
 
 # ----- bnc: env resolves, and -I/-L overrides a bogus env ----------
 # (1) env supplies both paths, no -I/-L.

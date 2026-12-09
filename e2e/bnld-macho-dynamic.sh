@@ -48,14 +48,21 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/binate_e2e_bnld_macho.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 # ----- build bnas + bnld from the current tree -----
+# One gen2 compiles both tools (each build script would otherwise build its own).
+GEN2_BNC="$TMP/gen2-bnc"
+if ! "$BINATE_DIR/scripts/build-bnc.sh" -o "$GEN2_BNC" > "$TMP/build_bnc.log" 2>&1; then
+    echo "FAIL: could not build bnc" >&2
+    cat "$TMP/build_bnc.log" >&2
+    exit 1
+fi
 BNAS="$TMP/bnas"
-if ! "$BINATE_DIR/scripts/build-bnas.sh" -o "$BNAS" > "$TMP/build_bnas.log" 2>&1; then
+if ! "$BINATE_DIR/scripts/build-bnas.sh" --bnc "$GEN2_BNC" -o "$BNAS" > "$TMP/build_bnas.log" 2>&1; then
     echo "FAIL: could not build bnas" >&2
     cat "$TMP/build_bnas.log" >&2
     exit 1
 fi
 BNLD="$TMP/bnld"
-if ! "$BINATE_DIR/scripts/build-bnld.sh" -o "$BNLD" > "$TMP/build_bnld.log" 2>&1; then
+if ! "$BINATE_DIR/scripts/build-bnld.sh" --bnc "$GEN2_BNC" -o "$BNLD" > "$TMP/build_bnld.log" 2>&1; then
     echo "FAIL: could not build bnld" >&2
     cat "$TMP/build_bnld.log" >&2
     exit 1

@@ -1,0 +1,284 @@
+package "pkg/binate/lint"
+
+import "pkg/binate/ast"
+import "pkg/binate/buf"
+import "pkg/binate/token"
+import "pkg/binate/types"
+import "pkg/std/containers/vec"
+
+// ============================================================
+// Rule: loop-closure-store
+// ============================================================
+//
+// A capturing `*func` closure site -- a function literal, or a method value -- keeps one
+// closure record per frame, and each evaluation of the site snapshots its captures into that
+// record again (func.closure.allocation): every value the site made in the frame calls with
+// the latest captures.  So in a loop, a value of such a site stored where it outlives the
+// iteration calls with a later iteration's captures:
+// `for i := 0; i < 3; i++ { fs[i] = func() int { return i } }` gives three closures that
+// all return 2.  An `@func` literal allocates a record per evaluation.
+//
+// Best-effort, like func-value-escape: the stores checked are assignments, in a loop, to a
+// variable declared outside the loop's body (a field or element of one included), or through
+// a pointer or a slice; the value stored is checked directly, as an element of a composite
+// literal, or as the operand of a conversion or of `box`.  A function literal that
+// func-value-escape reports escaping the frame is left to it: one stored in a function's own
+// body, outside a loop's header, by a store whose last step is through a pointer or a slice
+// (lhsEscapesLocalFrame) -- directly, as a composite literal's element or as `box`'s operand.
+// A function literal's body is a frame of its own, walked with no loop.
+
+// lcsWalk is the walk of one frame: the names declared in its blocks so far, innermost last;
+// loopMark, how many of them are declared outside the innermost loop's body (-1 outside
+// every loop); and escapeWalked, whether func-value-escape walks the statements being walked
+// -- a function's own body's, but no function literal's and no loop header's (lintStmt).
+type lcsWalk struct {
+	names        @vec.Vec[@[]char]
+	loopMark     int
+	escapeWalked bool
+}
+
+// lintLoopClosureStores checks every function body in file, function literals' included.
+func lintLoopClosureStores(ctx @lintCtx, file @ast.File) {
+	for i := 0; i < len(file.Decls); i++ {
+		lcsDecl(ctx, file.Decls[i])
+	}
+}
+
+// lcsDecl checks a package-level declaration: a function's body, and the function literals
+// in a variable's initializer, a group's members included.
+func lcsDecl(ctx @lintCtx, d @ast.Decl) {
+	if d == nil { return }
+	if d.Kind == ast.DECL_FUNC && d.Body != nil { lcsFrame(ctx, d.Body, false) }
+	if d.Kind == ast.DECL_VAR && d.Value != nil { lcsLits(ctx, d.Value) }
+	for i := 0; i < len(d.Decls); i++ {
+		lcsDecl(ctx, d.Decls[i])
+	}
+}
+
+// lcsFrame walks body, a frame of its own: a function's (nested false) or a function
+// literal's.
+func lcsFrame(ctx @lintCtx, body @ast.Stmt, nested bool) {
+	var w @lcsWalk = make(lcsWalk)
+	w.names = vec.New[@[]char]()
+	w.loopMark = -1
+	w.escapeWalked = !nested
+	lcsStmt(ctx, w, body)
+}
+
+// lcsLits walks each function literal in e as a frame of its own (its body's own literals
+// are reached from there).
+func lcsLits(ctx @lintCtx, e @ast.Expr) {
+	if e == nil { return }
+	if e.Kind == ast.EXPR_FUNC_LIT {
+		if e.DeclRef != nil && e.DeclRef.Body != nil { lcsFrame(ctx, e.DeclRef.Body, true) }
+		return
+	}
+	lcsLits(ctx, e.X)
+	lcsLits(ctx, e.Y)
+	lcsLits(ctx, e.Z)
+	for i := 0; i < len(e.Args); i++ {
+		lcsLits(ctx, e.Args[i])
+	}
+	for i := 0; i < len(e.Elems); i++ {
+		if e.Elems[i] != nil {
+			lcsLits(ctx, e.Elems[i].Key)
+			lcsLits(ctx, e.Elems[i].Value)
+		}
+	}
+}
+
+// lcsPopTo forgets the names declared after the first n.
+func lcsPopTo(w @lcsWalk, n int) {
+	for w.names.Len() > n {
+		w.names.Pop()
+	}
+}
+
+// lcsDeclare records the names a declaration statement's declaration introduces, a group's
+// members included.
+func lcsDeclare(ctx @lintCtx, w @lcsWalk, d @ast.Decl) {
+	if d == nil { return }
+	if d.Value != nil { lcsLits(ctx, d.Value) }
+	if len(d.Name) > 0 { w.names.Push(d.Name) }
+	for i := 0; i < len(d.Decls); i++ {
+		lcsDeclare(ctx, w, d.Decls[i])
+	}
+}
+
+// lcsBlock walks stmts as a block: the names they declare go out of scope at its end.
+func lcsBlock(ctx @lintCtx, w @lcsWalk, stmts *[]@ast.Stmt) {
+	var mark int = w.names.Len()
+	for i := 0; i < len(stmts); i++ {
+		lcsStmt(ctx, w, stmts[i])
+	}
+	lcsPopTo(w, mark)
+}
+
+// lcsStmt walks a statement of the frame.
+func lcsStmt(ctx @lintCtx, w @lcsWalk, s @ast.Stmt) {
+	if s == nil { return }
+	if s.Kind == ast.STMT_BLOCK {
+		lcsBlock(ctx, w, s.Stmts)
+		return
+	}
+	if s.Kind == ast.STMT_FOR {
+		lcsFor(ctx, w, s)
+		return
+	}
+	if s.Kind == ast.STMT_SWITCH || s.Kind == ast.STMT_TYPE_SWITCH {
+		lcsLits(ctx, s.X)
+		for i := 0; i < len(s.Cases); i++ {
+			var cc @ast.CaseClause = s.Cases[i]
+			if cc == nil { continue }
+			for j := 0; j < len(cc.Exprs); j++ {
+				lcsLits(ctx, cc.Exprs[j])
+			}
+			var mark int = w.names.Len()
+			if len(s.Binder) > 0 { w.names.Push(s.Binder) }
+			lcsBlock(ctx, w, cc.Body)
+			lcsPopTo(w, mark)
+		}
+		return
+	}
+	if s.Kind == ast.STMT_DECL {
+		lcsDeclare(ctx, w, s.DeclRef)
+		return
+	}
+	for i := 0; i < len(s.Exprs); i++ {
+		lcsLits(ctx, s.Exprs[i])
+	}
+	for i := 0; i < len(s.Exprs2); i++ {
+		lcsLits(ctx, s.Exprs2[i])
+	}
+	lcsLits(ctx, s.X)
+	if s.Kind == ast.STMT_SHORT_VAR {
+		for i := 0; i < len(s.Exprs); i++ {
+			if s.Exprs[i] != nil && s.Exprs[i].Kind == ast.EXPR_IDENT { w.names.Push(s.Exprs[i].Name) }
+		}
+	}
+	if s.Kind == ast.STMT_ASSIGN && s.Op == cast(int, token.ASSIGN) && w.loopMark >= 0 &&
+			len(s.Exprs) == len(s.Exprs2) {
+		for i := 0; i < len(s.Exprs); i++ {
+			lcsStore(ctx, w, s.Exprs[i], s.Exprs2[i])
+		}
+	}
+	lcsStmt(ctx, w, s.Init)
+	lcsStmt(ctx, w, s.Body)
+	lcsStmt(ctx, w, s.Else)
+	lcsStmt(ctx, w, s.Post)
+}
+
+// lcsFor walks a loop: its header's names are declared outside its body, once for the whole
+// loop, and a range loop's value inside it, anew for each iteration (its index, an int,
+// holds no closure).  func-value-escape walks the body alone, not the header's init and post.
+func lcsFor(ctx @lintCtx, w @lcsWalk, s @ast.Stmt) {
+	var mark int = w.names.Len()
+	var outer int = w.loopMark
+	var walked bool = w.escapeWalked
+	w.escapeWalked = false
+	lcsStmt(ctx, w, s.Init)
+	w.escapeWalked = walked
+	lcsLits(ctx, s.X)
+	w.loopMark = w.names.Len()
+	if s.ForVal != nil && s.ForVal.Kind == ast.EXPR_IDENT { w.names.Push(s.ForVal.Name) }
+	lcsStmt(ctx, w, s.Body)
+	w.escapeWalked = false
+	lcsStmt(ctx, w, s.Post)
+	w.escapeWalked = walked
+	w.loopMark = outer
+	lcsPopTo(w, mark)
+}
+
+// lcsStore checks a value assigned in a loop to lhs: one stored through a pointer or a slice,
+// or into a variable declared outside the loop's body, outlives the iteration.  A store
+// func-value-escape walks whose last step escapes the frame (lintAssignStmt) is that rule's.
+func lcsStore(ctx @lintCtx, w @lcsWalk, lhs @ast.Expr, rhs @ast.Expr) {
+	if lhs == nil || lhs.Kind == ast.EXPR_IDENT && streq(lhs.Name, "_") { return }
+	if !lcsThroughPointer(ctx, lhs) && lcsDeclaredInLoop(w, lcsRoot(lhs)) { return }
+	lcsValue(ctx, rhs, w.escapeWalked && lhsEscapesLocalFrame(ctx, lhs))
+}
+
+// lcsThroughPointer reports whether a store to lhs goes through a pointer or a slice -- to
+// memory that is not a local's, wherever lhs's root is declared.
+func lcsThroughPointer(ctx @lintCtx, lhs @ast.Expr) bool {
+	for lhs != nil {
+		if lhsEscapesLocalFrame(ctx, lhs) { return true }
+		if lhs.Kind != ast.EXPR_SELECTOR && lhs.Kind != ast.EXPR_INSTANTIATE_OR_INDEX { return false }
+		lhs = lhs.X
+	}
+	return false
+}
+
+// lcsRoot returns the variable whose field or element lhs is (lhs itself for a variable), or
+// nil when lhs is no field or element of a variable.
+func lcsRoot(lhs @ast.Expr) @ast.Expr {
+	for lhs != nil && (lhs.Kind == ast.EXPR_SELECTOR || lhs.Kind == ast.EXPR_INSTANTIATE_OR_INDEX) {
+		lhs = lhs.X
+	}
+	if lhs != nil && lhs.Kind == ast.EXPR_IDENT { return lhs }
+	var none @ast.Expr
+	return none
+}
+
+// lcsDeclaredInLoop reports whether the variable root names is declared in the innermost
+// loop's body (searching its blocks' names, innermost first).
+func lcsDeclaredInLoop(w @lcsWalk, root @ast.Expr) bool {
+	if root == nil { return false }
+	for i := w.names.Len() - 1; i >= w.loopMark; i-- {
+		if streq(w.names.Get(i), root.Name) { return true }
+	}
+	return false
+}
+
+// lcsValue reports each capturing `*func` closure site e stores: e itself, an element of a
+// composite literal, or the operand of a conversion or of `box`.  A function literal is left
+// to func-value-escape where that rule reports it (escapes), which it does through a composite
+// literal and `box` but not through a conversion (lintFuncValueEscapeValue).
+func lcsValue(ctx @lintCtx, e @ast.Expr, escapes bool) {
+	if e == nil { return }
+	if e.Kind == ast.EXPR_BUILTIN && len(e.Args) == 1 && e.Op == cast(int, token.BOX) {
+		lcsValue(ctx, e.Args[0], escapes)
+		return
+	}
+	if e.Kind == ast.EXPR_BUILTIN && len(e.Args) == 1 &&
+			(e.Op == cast(int, token.CAST) || e.Op == cast(int, token.UNSAFE_CAST) ||
+					e.Op == cast(int, token.BIT_CAST)) {
+		lcsValue(ctx, e.Args[0], false)
+		return
+	}
+	if e.Kind == ast.EXPR_COMPOSITE {
+		for i := 0; i < len(e.Elems); i++ {
+			if e.Elems[i] != nil { lcsValue(ctx, e.Elems[i].Value, escapes) }
+		}
+		return
+	}
+	if e.Kind == ast.EXPR_FUNC_LIT && !escapes && e.DeclRef != nil && len(e.DeclRef.Captures) > 0 &&
+			lcsRawFunc(ctx, e) {
+		addDiag(ctx, e.Pos, "loop-closure-store",
+				buf.CopyStr("capturing *func(...) literal made in a loop is stored past the iteration; "
+						"its site keeps one closure record per frame, so every value it made there calls "
+						"with the latest captures -- use @func(...) for a closure per iteration"))
+		return
+	}
+	if lcsMethodValue(ctx, e) {
+		addDiag(ctx, e.Pos, "loop-closure-store",
+				buf.CopyStr("method value made in a loop is stored past the iteration; its site keeps "
+						"one closure record per frame, so every value it made there calls with the latest "
+						"receiver -- use an @func(...) literal calling the method for a value per iteration"))
+	}
+}
+
+// lcsRawFunc reports whether e's type is a raw function value (`*func`, through named and
+// readonly wrappers).
+func lcsRawFunc(ctx @lintCtx, e @ast.Expr) bool {
+	var t @types.Type = types.StripWrappers(ctx.Checker.ExprType(e.ResolvedTypeID))
+	return t != nil && t.Kind == types.TYP_FUNC_VALUE
+}
+
+// lcsMethodValue reports whether e is a method value `x.M`: a selector that reads no field,
+// names no package's member and is no method expression (`T.M`).
+func lcsMethodValue(ctx @lintCtx, e @ast.Expr) bool {
+	if e.Kind != ast.EXPR_SELECTOR || e.FieldSel || e.X == nil { return false }
+	if ctx.Checker.ExprSymbol(e) != nil || ctx.Checker.ExprDenotedType(e.X) != nil { return false }
+	return lcsRawFunc(ctx, e)
+}

@@ -11,7 +11,8 @@
 #   single  the single-file conformance tests (the files conformance/run.sh
 #           runs as one-file programs)
 #   multi   the multi-package conformance tests, each built from its main.bn
-#           with its directory prepended to the search paths
+#           with its directory, then its root2/ when it has one, prepended to the
+#           search paths (as conformance/run.sh's runners do)
 #   bnc     cmd/bnc itself
 #
 # -t compiles for a bnc --target key (also handed to binate-paths.sh, for the
@@ -60,15 +61,21 @@ one() {
     d=$(mktemp -d "$OUT/job.XXXXXX") || exit 2
     mkdir -p "$d/b" "$d/a"
     root=$BINATE_DIR
-    if [ "$kind" = multi ]; then root=$(dirname "$BINATE_DIR/$f"); fi
+    root2=
+    if [ "$kind" = multi ]; then
+        root=$(dirname "$BINATE_DIR/$f")
+        if [ -d "$root/root2" ]; then root2=$root/root2; fi
+    fi
     tflags=
     if [ -n "$TARGET" ]; then tflags="--target $TARGET"; fi
     paths="$BINATE_DIR/scripts/binate-paths.sh"
     # tflags and FLAGS are split into words on purpose.
     # shellcheck disable=SC2086
-    ip=$("$paths" --iface --base "$BINATE_DIR" --prepend "$root" $tflags)
+    ip=$("$paths" --iface --base "$BINATE_DIR" --prepend "$root" ${root2:+--prepend "$root2"} \
+        $tflags)
     # shellcheck disable=SC2086
-    lp=$("$paths" --impl --base "$BINATE_DIR" --prepend "$root" $tflags)
+    lp=$("$paths" --impl --base "$BINATE_DIR" --prepend "$root" ${root2:+--prepend "$root2"} \
+        $tflags)
     for side in b a; do
         if [ $side = b ]; then bnc=$BEFORE; else bnc=$AFTER; fi
         # shellcheck disable=SC2086

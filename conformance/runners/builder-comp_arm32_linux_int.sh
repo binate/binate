@@ -60,14 +60,15 @@ runner_exec() {
     _rc=0
     bn="$1"
     root="$2"
+    root2="$(conf_root2 "$root")"
     # qemu-user shares the host filesystem, so the arm32 bni resolves the -I/-L
     # search paths (host directories) directly.  QEMU_LD_PREFIX points qemu at the
     # cross sysroot for the dynamic linker (/lib/ld-linux-armhf.so.3).
     QEMU_LD_PREFIX="${QEMU_LD_PREFIX:-/usr/arm-linux-gnueabihf}"
     export QEMU_LD_PREFIX
     if [ -n "$root" ]; then
-        ifaces="$("$BINATE_DIR/scripts/binate-paths.sh" --iface --base "$BINATE_DIR" --prepend "$root")"
-        impls="$("$BINATE_DIR/scripts/binate-paths.sh" --impl --base "$BINATE_DIR" --prepend "$root")"
+        ifaces="$("$BINATE_DIR/scripts/binate-paths.sh" --iface --base "$BINATE_DIR" --prepend "$root" ${root2:+--prepend "$root2"})"
+        impls="$("$BINATE_DIR/scripts/binate-paths.sh" --impl --base "$BINATE_DIR" --prepend "$root" ${root2:+--prepend "$root2"})"
     else
         ifaces="$("$BINATE_DIR/scripts/binate-paths.sh" --iface --base "$BINATE_DIR")"
         impls="$("$BINATE_DIR/scripts/binate-paths.sh" --impl --base "$BINATE_DIR")"

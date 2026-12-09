@@ -72,6 +72,7 @@ runner_exec() {
     _rc=0
     bn="$1"
     root="$2"
+    root2="$(conf_root2 "$root")"
     name="$(basename "$bn" .bn)"
     tmpbin="$(mktemp "${TMPDIR:-/tmp}/binate_conform_${name}_XXXXXX")"
     bdir="$(mktemp -d "${TMPDIR:-/tmp}/binate_build_XXXXXX")"
@@ -89,7 +90,7 @@ runner_exec() {
     OLDIFS=$IFS; IFS='
 '; set -- $(_baremetal_bnc_extra_args); IFS=$OLDIFS
     compile_out=$("$GEN1_COMPILER" -I "$("$BINATE_DIR/scripts/binate-paths.sh" --iface --base "$BINATE_DIR" --target arm32-baremetal)" -L "$("$BINATE_DIR/scripts/binate-paths.sh" --impl --base "$BINATE_DIR" --target arm32-baremetal)" \
-        -I "$compile_root" -L "$compile_root" --target arm32-baremetal \
+        -I "$compile_root" -L "$compile_root" ${root2:+-I "$root2" -L "$root2"} --target arm32-baremetal \
         --backend native \
         --runtime "$BINATE_DIR/runtime/baremetal_arm32/crt0.s" \
         "$@" \

@@ -28,7 +28,9 @@
 # Test formats:
 #   Single-file: NNN_name.bn + NNN_name.expected (positive: run and compare output)
 #   Single-file: NNN_name.bn + NNN_name.error    (negative: must fail, output contains error strings)
-#   Multi-package: NNN_name/ directory with main.bn, expected, and pkg/ subdirectory
+#   Multi-package: NNN_name/ directory with main.bn, expected, and pkg/ subdirectory,
+#   and optionally root2/, a second search root after the test's directory
+#   (a package's .bni under one root and its impl dir under the other, say)
 #
 # Per-mode overrides:
 #   NNN_name.expected.<mode> / NNN_name.error.<mode> (single-file) or
@@ -268,6 +270,13 @@ OVERRIDE_MODE=""
 case "$MODE" in
     *_native_arm32_*) OVERRIDE_MODE=$(printf '%s' "$MODE" | sed 's/_native_arm32_/_arm32_/') ;;
 esac
+
+# conf_root2 prints a multi-package test's second search root, ROOT/root2, or nothing when
+# the test has none (or is a single file, ROOT empty).  Each runner adds it after the test's
+# own root to the compiler's -I and -L.
+conf_root2() {
+    if [ -n "$1" ] && [ -d "$1/root2" ]; then printf '%s' "$1/root2"; fi
+}
 
 # Load the runner.  A runner defines runner_setup, runner_cleanup and
 # runner_exec BN ROOT, which prints the test program's combined stdout+stderr

@@ -15,7 +15,8 @@
 # directory and may only use whitelisted imports. Multi-package tests
 # (conformance/NNN_name/) may additionally import any "pkg/X" whose
 # fixture exists at NNN_name/pkg/X/, NNN_name/pkg/X.bn, or
-# NNN_name/pkg/X.bni.
+# NNN_name/pkg/X.bni, or the same under the test's second search root,
+# NNN_name/root2/.
 #
 # Per-import exemptions live in conformance-imports.whitelist
 # (one `<conformance-relative-path>:<import-path>` per line). Use
@@ -117,12 +118,16 @@ while IFS="$TAB" read -r f imp; do
         _d="${_d%/*}"
     done
     if [ -n "$test_root" ]; then
-        local_path="$test_root/$imp"
-        if [ -d "$local_path" ] || \
-           [ -f "$local_path.bn" ] || \
-           [ -f "$local_path.bni" ]; then
-            continue
-        fi
+        found=0
+        for local_path in "$test_root/$imp" "$test_root/root2/$imp"; do
+            if [ -d "$local_path" ] || \
+               [ -f "$local_path.bn" ] || \
+               [ -f "$local_path.bni" ]; then
+                found=1
+                break
+            fi
+        done
+        [ "$found" = 1 ] && continue
     fi
 
     # Per-file exemption? (single grep against the pre-stripped whitelist)

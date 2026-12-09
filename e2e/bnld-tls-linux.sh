@@ -1,19 +1,22 @@
 #!/bin/sh
 # e2e/bnld-tls-linux.sh — End-to-end proof that bnld links C `__thread` variables into RUNNABLE
-# x86-64 and aarch64 Linux executables, static and dynamic, reached by local-exec and by
-# initial-exec code.  clang compiles tls.c (five thread-local variables: two initialized in
+# x86-64, aarch64 and arm32 Linux executables -- static and dynamic, arm32 static only (bnld
+# links no dynamic arm32 program) -- reached by local-exec and by initial-exec code.  clang
+# compiles tls.c (five thread-local variables: two initialized in
 # .tdata, three in .tbss, one aligned to 32) with -ftls-model=local-exec; check() exits 42 only
 # if each variable starts with its initial value, the aligned one is aligned, and writes read
 # back.  tlsdefs.c defines the same variables and tlsuse.c has the same check() over them as
 # `extern __thread` (e without its alignment, so the check of it stays), which clang reaches by
 # initial-exec (its default for a declaration, even without -fpic): bnld rewrites those loads of
 # a GOT slot into local-exec.  On aarch64 tlsuse.c is also built in the tiny code model, whose
-# initial-exec loads are literal loads, which reach a GOT slot bnld fills with the offset.
+# initial-exec loads are literal loads, which reach a GOT slot bnld fills with the offset, as
+# every arm32 initial-exec load does.  An arm32 link must load at 0x10000, lld's and GNU ld's
+# arm32 base, and its e_flags say EABI 5, hard-float.
 #   * static  — a freestanding program: rt.c finds the PT_TLS header through the auxiliary
 #               vector's AT_PHDR, copies the template into a block and points the thread pointer
 #               at it as the ABI places it (x86-64: the block ends at the thread pointer, whose
-#               first word points at itself; aarch64: the block follows a 16-byte control
-#               block), then calls check().
+#               first word points at itself; aarch64 / arm32: the block follows a 16- / 8-byte
+#               control block), then calls check().
 #   * dynamic — linked against libc.so.6; ld.so sets the thread pointer up from PT_TLS before
 #               _start calls check() and passes its result to exit.
 # Each link is checked to have a PT_TLS header, whether or not the program can run here.
@@ -21,9 +24,7 @@
 # Runs need a Linux environment for each arch: native on a Linux host of that arch, else via
 # Docker (debian:stable-slim) on a Linux CI lane or with BINATE_E2E_DOCKER=1 locally; otherwise
 # the run SKIPs, as do the dynamic links without the arch's libc.so.6 to read
-# (scripts/lib/linux-libc-sysroot.sh).  Without clang the whole script SKIPs.  (bnld's command
-# line has no arm32 Linux target, so arm32's local-exec relocation is covered by the link
-# package's unit tests alone.)
+# (scripts/lib/linux-libc-sysroot.sh).  Without clang the whole script SKIPs.
 #
 # Exit 0 on pass (including skips); non-zero on any failure.
 
@@ -105,13 +106,18 @@ int cstart(u64 *sp) {
         if (p[0] == 5) phnum = p[1];
     }
     u64 vaddr = 0, filesz = 0, memsz = 0, align = 0;
+#if defined(__arm__)
+    const u64 phent = 32, at_align = 7, tcb = 8; /* Elf32_Phdr; u64 is a 32-bit word here */
+#else
+    const u64 phent = 56, at_align = 6, tcb = 16;
+#endif
     for (u64 i = 0; i < phnum; i++) {
-        volatile u64 *ph = (volatile u64 *)(phdr + 56 * i);
+        volatile u64 *ph = (volatile u64 *)(phdr + phent * i);
         if ((ph[0] & 0xffffffff) != 7) continue;
         vaddr = ph[2];
         filesz = ph[4];
         memsz = ph[5];
-        align = ph[6];
+        align = ph[at_align];
     }
     if (align == 0 || align > 64) return 10;
     volatile unsigned char *blk = area;
@@ -120,7 +126,7 @@ int cstart(u64 *sp) {
     *(volatile u64 *)tp = tp; /* %fs:0 reads the thread pointer itself */
 #else
     u64 tp = (u64)area;
-    blk = area + ((16 + align - 1) & ~(align - 1));
+    blk = area + ((tcb + align - 1) & ~(align - 1));
 #endif
     volatile unsigned char *src = (volatile unsigned char *)vaddr;
     for (u64 i = 0; i < memsz; i++) blk[i] = i < filesz ? src[i] : 0;
@@ -130,17 +136,41 @@ int cstart(u64 *sp) {
 }
 EOF
 
-# has_pt_tls <path>: whether the ELF64 file has a PT_TLS (7) program header.
+# has_pt_tls <path>: whether the ELF file (ELF64, or ELF32 by its class byte) has a PT_TLS (7)
+# program header.
 has_pt_tls() {
-    _phoff="$(od -An -tu8 -j32 -N8 "$1" | tr -d ' ')"
-    _phnum="$(od -An -tu2 -j56 -N2 "$1" | tr -d ' ')"
+    if [ "$(od -An -tu1 -j4 -N1 "$1" | tr -d ' ')" = 1 ]; then
+        _phoff="$(od -An -tu4 -j28 -N4 "$1" | tr -d ' ')"
+        _phnum="$(od -An -tu2 -j44 -N2 "$1" | tr -d ' ')"
+        _phent=32
+    else
+        _phoff="$(od -An -tu8 -j32 -N8 "$1" | tr -d ' ')"
+        _phnum="$(od -An -tu2 -j56 -N2 "$1" | tr -d ' ')"
+        _phent=56
+    fi
     _i=0
     while [ "$_i" -lt "$_phnum" ]; do
-        _t="$(od -An -tu4 -j$((_phoff + _i * 56)) -N4 "$1" | tr -d ' ')"
+        _t="$(od -An -tu4 -j$((_phoff + _i * _phent)) -N4 "$1" | tr -d ' ')"
         [ "$_t" = 7 ] && return 0
         _i=$((_i + 1))
     done
     return 1
+}
+
+# load_vaddr32 <path>: the p_vaddr of the ELF32 file's first PT_LOAD (1) program header, in
+# decimal, or nothing.
+load_vaddr32() {
+    _phoff="$(od -An -tu4 -j28 -N4 "$1" | tr -d ' ')"
+    _phnum="$(od -An -tu2 -j44 -N2 "$1" | tr -d ' ')"
+    _i=0
+    while [ "$_i" -lt "$_phnum" ]; do
+        _p=$((_phoff + _i * 32))
+        if [ "$(od -An -tu4 -j$_p -N4 "$1" | tr -d ' ')" = 1 ]; then
+            od -An -tu4 -j$((_p + 8)) -N4 "$1" | tr -d ' '
+            return 0
+        fi
+        _i=$((_i + 1))
+    done
 }
 
 # cc_obj <arch-triple> <name> [<flag>...]: compile $TMP/<name>.c for the triple to
@@ -348,4 +378,56 @@ if SYSROOT="$(linux_libc_sysroot aarch64 "$TMP/sysroot_a64")"; then
 else
     echo "SKIP: tls_dyn_a64 needs an aarch64 libc.so.6 to read (an aarch64 Linux host, or Docker)"
 fi
+
+# ----- arm32 -----
+# clang's local-exec code reads the thread pointer through __aeabi_read_tp, which start_arm32
+# defines; set_tp sets it with the set_tls system call (0xf0005), keeping r7.
+cc_obj armv7a-linux-gnueabihf tls -ftls-model=local-exec
+cc_obj armv7a-linux-gnueabihf tlsdefs
+cc_obj armv7a-linux-gnueabihf tlsuse
+cc_obj armv7a-linux-gnueabihf rt
+asm_obj linux-arm32 start_arm32 <<'EOF'
+.section text
+.global _start
+.global cstart
+.global set_tp
+.global __aeabi_read_tp
+_start:
+	mov r0, sp
+	bl cstart
+	mov r7, #1
+	svc #0
+set_tp:
+	push {r7, lr}
+	mov r7, #0xf0000
+	add r7, r7, #5
+	svc #0
+	pop {r7, pc}
+__aeabi_read_tp:
+	mrc p15, 0, r0, c13, c0, 3
+	bx lr
+EOF
+link_exe tls_static_arm32 -target linux-arm32 "$TMP/start_arm32.o" \
+        "$TMP/rt-armv7a-linux-gnueabihf.o" "$TMP/tls-armv7a-linux-gnueabihf.o"
+echo "PASS: tls_static_arm32 links to a static arm32 ELF with a PT_TLS header"
+link_exe tlsie_static_arm32 -target linux-arm32 "$TMP/start_arm32.o" \
+        "$TMP/rt-armv7a-linux-gnueabihf.o" "$TMP/tlsuse-armv7a-linux-gnueabihf.o" \
+        "$TMP/tlsdefs-armv7a-linux-gnueabihf.o"
+echo "PASS: tlsie_static_arm32 (initial-exec GOT slots) links to a static arm32 ELF"
+for _n in tls_static_arm32 tlsie_static_arm32; do
+    _ef="$(od -An -tx4 -j36 -N4 "$TMP/$_n" | tr -d ' ')"
+    if [ "$_ef" != 05000400 ]; then
+        echo "FAIL: $_n's e_flags are $_ef, not 05000400 (EABI 5, hard-float)" >&2
+        exit 1
+    fi
+    _va="$(load_vaddr32 "$TMP/$_n")"
+    if [ "$_va" != 65536 ]; then
+        echo "FAIL: $_n's first PT_LOAD is at $_va, not 65536 (0x10000, arm32's base)" >&2
+        exit 1
+    fi
+done
+echo "PASS: the arm32 links load at 0x10000, and their e_flags say EABI 5, hard-float"
+can_run armv7l linux/arm/v7 /lib/ld-linux-armhf.so.3
+run_check tls_static_arm32 linux/arm/v7
+run_check tlsie_static_arm32 linux/arm/v7
 exit 0

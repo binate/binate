@@ -1,9 +1,14 @@
 #!/bin/sh
-# e2e/bnld-tls-linux.sh — End-to-end proof that bnld links C `__thread` variables reached by
-# local-exec code into RUNNABLE x86-64 and aarch64 Linux executables, static and dynamic.
-# clang compiles tls.c (five thread-local variables: two initialized in .tdata, three in .tbss,
-# one aligned to 32) with -ftls-model=local-exec; check() exits 42 only if each variable starts
-# with its initial value, the aligned one is aligned, and writes read back.
+# e2e/bnld-tls-linux.sh — End-to-end proof that bnld links C `__thread` variables into RUNNABLE
+# x86-64 and aarch64 Linux executables, static and dynamic, reached by local-exec and by
+# initial-exec code.  clang compiles tls.c (five thread-local variables: two initialized in
+# .tdata, three in .tbss, one aligned to 32) with -ftls-model=local-exec; check() exits 42 only
+# if each variable starts with its initial value, the aligned one is aligned, and writes read
+# back.  tlsdefs.c defines the same variables and tlsuse.c has the same check() over them as
+# `extern __thread` (e without its alignment, so the check of it stays), which clang reaches by
+# initial-exec (its default for a declaration, even without -fpic): bnld rewrites those loads of
+# a GOT slot into local-exec.  On aarch64 tlsuse.c is also built in the tiny code model, whose
+# initial-exec loads are literal loads, which reach a GOT slot bnld fills with the offset.
 #   * static  — a freestanding program: rt.c finds the PT_TLS header through the auxiliary
 #               vector's AT_PHDR, copies the template into a block and points the thread pointer
 #               at it as the ABI places it (x86-64: the block ends at the thread pointer, whose
@@ -52,12 +57,14 @@ if ! "$BINATE_DIR/scripts/build-bnld.sh" -o "$BNLD" > "$TMP/build_bnld.log" 2>&1
 fi
 . "$BINATE_DIR/scripts/lib/linux-libc-sysroot.sh"
 
-cat > "$TMP/tls.c" <<'EOF'
+cat > "$TMP/tlsdefs.c" <<'EOF'
 __thread int a = 42;
 __thread char b = 7;
 __thread long long c;
 __thread int d[3];
 __thread int e __attribute__((aligned(32)));
+EOF
+cat > "$TMP/check.c" <<'EOF'
 
 /* 0 when each variable starts with its initial value, e is aligned, and writes read back. */
 int check(void) {
@@ -71,6 +78,15 @@ int check(void) {
     return 0;
 }
 EOF
+cat "$TMP/tlsdefs.c" "$TMP/check.c" > "$TMP/tls.c"
+cat - "$TMP/check.c" > "$TMP/tlsuse.c" <<'EOF'
+extern __thread int a;
+extern __thread char b;
+extern __thread long long c;
+extern __thread int d[3];
+extern __thread int e;
+EOF
+cp "$TMP/tlsuse.c" "$TMP/tlsusetiny.c"
 cat > "$TMP/rt.c" <<'EOF'
 typedef unsigned long u64;
 void set_tp(u64 tp);
@@ -127,13 +143,17 @@ has_pt_tls() {
     return 1
 }
 
-# cc_obj <arch-triple> <name>: compile $TMP/<name>.c for the triple to $TMP/<name>-<triple>.o.
+# cc_obj <arch-triple> <name> [<flag>...]: compile $TMP/<name>.c for the triple to
+# $TMP/<name>-<triple>.o, with the flags.
 cc_obj() {
-    if ! clang -c -O1 -fno-pic -ftls-model=local-exec -ffreestanding -fno-builtin \
-            -fno-stack-protector -fno-asynchronous-unwind-tables -target "$1" \
-            -o "$TMP/$2-$1.o" "$TMP/$2.c" > "$TMP/$2-$1.cc.log" 2>&1; then
-        echo "FAIL: clang could not compile $2.c for $1" >&2
-        cat "$TMP/$2-$1.cc.log" >&2
+    _t="$1"
+    _n="$2"
+    shift 2
+    if ! clang -c -O1 -fno-pic -ffreestanding -fno-builtin -fno-stack-protector \
+            -fno-asynchronous-unwind-tables -target "$_t" "$@" \
+            -o "$TMP/$_n-$_t.o" "$TMP/$_n.c" > "$TMP/$_n-$_t.cc.log" 2>&1; then
+        echo "FAIL: clang could not compile $_n.c for $_t" >&2
+        cat "$TMP/$_n-$_t.cc.log" >&2
         exit 1
     fi
 }
@@ -207,7 +227,9 @@ run_check() {
 }
 
 # ----- x86-64 -----
-cc_obj x86_64-linux-gnu tls
+cc_obj x86_64-linux-gnu tls -ftls-model=local-exec
+cc_obj x86_64-linux-gnu tlsdefs
+cc_obj x86_64-linux-gnu tlsuse
 cc_obj x86_64-linux-gnu rt
 asm_obj linux-x64 start_x64 <<'EOF'
 .section text
@@ -244,19 +266,30 @@ EOF
 link_exe tls_static_x64 -target linux-x64 "$TMP/start_x64.o" "$TMP/rt-x86_64-linux-gnu.o" \
         "$TMP/tls-x86_64-linux-gnu.o"
 echo "PASS: tls_static_x64 links to a static x86-64 ELF with a PT_TLS header"
+link_exe tlsie_static_x64 -target linux-x64 "$TMP/start_x64.o" "$TMP/rt-x86_64-linux-gnu.o" \
+        "$TMP/tlsuse-x86_64-linux-gnu.o" "$TMP/tlsdefs-x86_64-linux-gnu.o"
+echo "PASS: tlsie_static_x64 (initial-exec) links to a static x86-64 ELF with a PT_TLS header"
 can_run x86_64 linux/amd64 /lib64/ld-linux-x86-64.so.2
 run_check tls_static_x64 linux/amd64
+run_check tlsie_static_x64 linux/amd64
 if SYSROOT="$(linux_libc_sysroot x86_64 "$TMP/sysroot_x64")"; then
     link_exe tls_dyn_x64 -target linux-x64 -dynamic --sysroot "$SYSROOT" "$TMP/dynstart_x64.o" \
             "$TMP/tls-x86_64-linux-gnu.o"
     echo "PASS: tls_dyn_x64 links to a dynamic x86-64 ELF with a PT_TLS header"
     run_check tls_dyn_x64 linux/amd64
+    link_exe tlsie_dyn_x64 -target linux-x64 -dynamic --sysroot "$SYSROOT" "$TMP/dynstart_x64.o" \
+            "$TMP/tlsuse-x86_64-linux-gnu.o" "$TMP/tlsdefs-x86_64-linux-gnu.o"
+    echo "PASS: tlsie_dyn_x64 (initial-exec) links to a dynamic x86-64 ELF with a PT_TLS header"
+    run_check tlsie_dyn_x64 linux/amd64
 else
     echo "SKIP: tls_dyn_x64 needs an x86-64 libc.so.6 to read (an x86-64 Linux host, or Docker)"
 fi
 
 # ----- aarch64 -----
-cc_obj aarch64-linux-gnu tls
+cc_obj aarch64-linux-gnu tls -ftls-model=local-exec
+cc_obj aarch64-linux-gnu tlsdefs
+cc_obj aarch64-linux-gnu tlsuse
+cc_obj aarch64-linux-gnu tlsusetiny -mcmodel=tiny
 cc_obj aarch64-linux-gnu rt
 asm_obj linux-aarch64 start_a64 <<'EOF'
 .section text
@@ -287,13 +320,31 @@ EOF
 link_exe tls_static_a64 -target linux-aarch64 "$TMP/start_a64.o" "$TMP/rt-aarch64-linux-gnu.o" \
         "$TMP/tls-aarch64-linux-gnu.o"
 echo "PASS: tls_static_a64 links to a static aarch64 ELF with a PT_TLS header"
+link_exe tlsie_static_a64 -target linux-aarch64 "$TMP/start_a64.o" "$TMP/rt-aarch64-linux-gnu.o" \
+        "$TMP/tlsuse-aarch64-linux-gnu.o" "$TMP/tlsdefs-aarch64-linux-gnu.o"
+echo "PASS: tlsie_static_a64 (initial-exec) links to a static aarch64 ELF with a PT_TLS header"
+link_exe tlsietiny_static_a64 -target linux-aarch64 "$TMP/start_a64.o" \
+        "$TMP/rt-aarch64-linux-gnu.o" "$TMP/tlsusetiny-aarch64-linux-gnu.o" \
+        "$TMP/tlsdefs-aarch64-linux-gnu.o"
+echo "PASS: tlsietiny_static_a64 (initial-exec GOT slots) links to a static aarch64 ELF"
 can_run aarch64 linux/arm64 /lib/ld-linux-aarch64.so.1
 run_check tls_static_a64 linux/arm64
+run_check tlsie_static_a64 linux/arm64
+run_check tlsietiny_static_a64 linux/arm64
 if SYSROOT="$(linux_libc_sysroot aarch64 "$TMP/sysroot_a64")"; then
     link_exe tls_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" "$TMP/dynstart_a64.o" \
             "$TMP/tls-aarch64-linux-gnu.o"
     echo "PASS: tls_dyn_a64 links to a dynamic aarch64 ELF with a PT_TLS header"
     run_check tls_dyn_a64 linux/arm64
+    link_exe tlsie_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" "$TMP/dynstart_a64.o" \
+            "$TMP/tlsuse-aarch64-linux-gnu.o" "$TMP/tlsdefs-aarch64-linux-gnu.o"
+    echo "PASS: tlsie_dyn_a64 (initial-exec) links to a dynamic aarch64 ELF with a PT_TLS header"
+    run_check tlsie_dyn_a64 linux/arm64
+    link_exe tlsietiny_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" \
+            "$TMP/dynstart_a64.o" "$TMP/tlsusetiny-aarch64-linux-gnu.o" \
+            "$TMP/tlsdefs-aarch64-linux-gnu.o"
+    echo "PASS: tlsietiny_dyn_a64 (initial-exec GOT slots) links to a dynamic aarch64 ELF"
+    run_check tlsietiny_dyn_a64 linux/arm64
 else
     echo "SKIP: tls_dyn_a64 needs an aarch64 libc.so.6 to read (an aarch64 Linux host, or Docker)"
 fi

@@ -1,0 +1,237 @@
+package "pkg/binate/link"
+
+import "pkg/binate/buf"
+
+// Initial-exec relocations (relocateTls routes them here): a reference to a thread-local
+// symbol's offset from the thread pointer, loaded from a GOT slot holding it.  For a symbol the
+// program defines, the offset is fixed at link time, so the load is rewritten into its
+// local-exec form where lld and GNU ld rewrite it -- x86-64's MOV / ADD of the slot into a MOV
+// / ADD / LEA of the offset as an immediate (APX's EVEX forms and MOVRS GNU ld's way: lld 21
+// lacks MOVRS and the plain EVEX ADD, and drops an EVEX ADD's R3 bit when R4 is set too), and
+// AArch64's ADRP / LDR of the slot into MOVZ / MOVK -- and otherwise the reference reaches a
+// linker-made slot holding the offset (got_tls.bn): AArch64's literal load and move-wide forms,
+// which lld 21 does not link and GNU ld links that way, and every arm32 reference, which
+// neither rewrites.
+
+// isTlsIeReloc reports whether a relocation of kind, in an object for machine, is an
+// initial-exec one: x86-64 GOTTPOFF and its CODE_4 / 5 / 6 forms, AArch64's TLSIE kinds, arm32's
+// TLS_IE32.
+func isTlsIeReloc(machine int, kind int) bool {
+	if machine == EM_X86_64 {
+		return kind == R_X86_64_GOTTPOFF || kind == R_X86_64_CODE_4_GOTTPOFF ||
+				kind == R_X86_64_CODE_5_GOTTPOFF || kind == R_X86_64_CODE_6_GOTTPOFF
+	}
+	if machine == EM_AARCH64 {
+		return kind >= R_AARCH64_TLSIE_MOVW_GOTTPREL_G1 && kind <= R_AARCH64_TLSIE_LD_GOTTPREL_PREL19
+	}
+	return machine == EM_ARM && kind == R_ARM_TLS_IE32
+}
+
+// tlsIeNeedsSlot reports whether an initial-exec relocation of kind (for machine) reaches a
+// linker-made GOT slot rather than being rewritten: AArch64's literal load and move-wide forms,
+// arm32's TLS_IE32.
+func tlsIeNeedsSlot(machine int, kind int) bool {
+	if machine == EM_AARCH64 {
+		return kind == R_AARCH64_TLSIE_LD_GOTTPREL_PREL19 || kind == R_AARCH64_TLSIE_MOVW_GOTTPREL_G1 ||
+				kind == R_AARCH64_TLSIE_MOVW_GOTTPREL_G0_NC
+	}
+	return machine == EM_ARM && kind == R_ARM_TLS_IE32
+}
+
+// relocateTlsIe applies initial-exec relocation rel of object o, its field at byteLoc in data
+// (address p), tp its symbol's offset from the thread pointer: rewritten into local-exec, or
+// reaching the symbol's slot (arm32: the slot + A - P, A the word in the field; AArch64: the
+// slot's distance in a literal LDR, or its offset from the GOT's start in a move-wide, signed as
+// lld writes such a chunk -- GNU ld 2.46 keeps the object's MOVN whatever the sign).  Returns ""
+// or an error: an instruction that cannot take the relocation, or a field out of range.
+func relocateTlsIe(t @SymbolTable, o int, rel InputReloc, tp int64, p uint64, data @[]uint8,
+		byteLoc int, symName *[]readonly char) @[]readonly char {
+	var obj @InputObject = t.Objs[o]
+	if obj.Machine == EM_X86_64 {
+		return relaxX64TlsIe(data, byteLoc, rel.Kind, rel.Addend, tp, symName, obj.Path)
+	}
+	if byteLoc < 0 || byteLoc + 4 > len(data) {
+		return buf.Concat("relocation offset out of range in ", obj.Path)
+	}
+	if !tlsIeNeedsSlot(obj.Machine, rel.Kind) {
+		return relaxAArch64TlsIe(data, byteLoc, rel.Kind, tp + rel.Addend, symName)
+	}
+	slot, ok := t.tlsGotSlotAddr(o, rel)
+	if !ok { return buf.Concat("internal error: no thread-local GOT slot for ", symName) }
+	if obj.Machine == EM_ARM {
+		// bnlint:allow managed-to-raw-assign - live local, read-only borrow
+		var r *[]readonly uint8 = data
+		var a int64 = u32(r, byteLoc)
+		if a >= 0x80000000 { a = a - 0x100000000 }
+		writeU32(data, byteLoc, cast(int64, slot) + a + rel.Addend - cast(int64, p))
+		return ""
+	}
+	if rel.Kind == R_AARCH64_TLSIE_LD_GOTTPREL_PREL19 {
+		return patchAArch64(data, byteLoc, R_AARCH64_LD_PREL_LO19, 0, slot, p, symName, obj.Path, false)
+	}
+	if !t.HasGotBase {
+		return buf.Concat("internal error: no GOT for the thread-local slot of ", symName)
+	}
+	var movw int = R_AARCH64_MOVW_PREL_G1
+	if rel.Kind == R_AARCH64_TLSIE_MOVW_GOTTPREL_G0_NC { movw = R_AARCH64_MOVW_PREL_G0_NC }
+	return patchAArch64Movw(data, byteLoc, movw, 0, slot - t.GotBase, cast(uint64, 0), symName)
+}
+
+// relaxAArch64TlsIe rewrites an AArch64 initial-exec ADRP (ADR_GOTTPREL_PAGE21) into MOVZ of
+// x's bits 31:16, LSL 16, and its 64-bit LDR (LD64_GOTTPREL_LO12_NC) into MOVK of bits 15:0,
+// each to the instruction's own register, x the offset from the thread pointer, as lld and GNU
+// ld rewrite them.  Returns "" or an error: x is outside [0, 2^32) (lld's check), or the
+// instruction is not an ADRP / a 64-bit LDR.
+func relaxAArch64TlsIe(data @[]uint8, byteLoc int, kind int, x int64,
+		symName *[]readonly char) @[]readonly char {
+	if x < 0 || x >= 0x100000000 {
+		return buf.Concat("initial-exec offset out of the 32 bits MOVZ / MOVK take for ", symName)
+	}
+	// bnlint:allow managed-to-raw-assign - live local, read-only borrow
+	var r *[]readonly uint8 = data
+	var insn int64 = u32(r, byteLoc)
+	if kind == R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 {
+		if (insn & 0x9f000000) != 0x90000000 {
+			return buf.Concat("R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 on an instruction other than ADRP for ",
+					symName)
+		}
+		writeU32(data, byteLoc, 0xd2a00000 | (((x >> 16) & 0xffff) << 5) | (insn & 0x1f))
+		return ""
+	}
+	if kind != R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC {
+		return buf.Concat("internal error: an initial-exec relocation with no rewrite, for ", symName)
+	}
+	if !isLd64GotWord(insn) {
+		return buf.Concat(
+				"R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC on an instruction other than a 64-bit LDR for ", symName)
+	}
+	writeU32(data, byteLoc, 0xf2800000 | ((x & 0xffff) << 5) | (insn & 0x1f))
+	return ""
+}
+
+// relaxX64TlsIe rewrites the x86-64 initial-exec instruction whose field is at byteLoc into its
+// local-exec form, the field the offset tp itself, as GNU ld rewrites each:
+//   - GOTTPOFF, REX 48 or 4C: MOV r, [rip + x] becomes MOV r, imm32 (C7 /0); ADD r, [rip + x]
+//     LEA r, [r + imm32] -- or ADD r, imm32 (81 /0) for RSP and R12, whose LEA would be longer --
+//     REX.R moving to REX.B (and staying in REX.R for the LEA).
+//   - CODE_4_GOTTPOFF, a REX2 with W set: MOV becomes MOV imm32, ADD ADD imm32, REX2's R3 / R4
+//     moving to B3 / B4.
+//   - CODE_5_GOTTPOFF, a REX 48 or 4C MOVRS (0F 38 8B): MOV imm32, two CS prefixes in the 0F 38
+//     escape's place.
+//   - CODE_6_GOTTPOFF, EVEX map 4 with W set and no prefix: ADD r, [rip + x] (03), or with ND
+//     ADD r2, r1, [rip + x] (01), becomes ADD imm32, EVEX's R3 / R4 moving to B3 / B4; MOVRS (8B,
+//     neither ND nor NF) a REX2 MOV imm32 behind two CS prefixes.  An ADD into memory (01 without
+//     ND), which GNU ld rewrites into an ADD into the register, is an error, as lld makes it.
+// The ModRM's register moves to its r/m (mod 11).  lld rewrites the same where it has the form.
+// The addend must be the field's distance back from the instruction's end, -4: another reaches
+// a word beside the slot, which has no local-exec form (lld writes the offset plus A + 4, GNU ld
+// the offset whatever A is).  Returns "" or an error: another instruction (both linkers reject
+// it), another addend, or an offset past 32 bits.
+func relaxX64TlsIe(data @[]uint8, byteLoc int, kind int, addend int64, tp int64,
+		symName *[]readonly char, objPath *[]readonly char) @[]readonly char {
+	if addend != 0 - 4 {
+		return buf.Concat("an initial-exec reference with an addend other than the field's -4, for ",
+				symName)
+	}
+	var v int64 = tp
+	if v < 0 - 0x80000000 || v > 0x7fffffff {
+		return buf.Concat("initial-exec offset out of range for ", symName)
+	}
+	var back int = 3
+	if kind == R_X86_64_CODE_4_GOTTPOFF { back = 4 }
+	if kind == R_X86_64_CODE_5_GOTTPOFF { back = 5 }
+	if kind == R_X86_64_CODE_6_GOTTPOFF { back = 6 }
+	if byteLoc < 0 || byteLoc + 4 > len(data) {
+		return buf.Concat("relocation offset out of range in ", objPath)
+	}
+	if byteLoc < back { return tlsIeInsnError(kind, symName) } // no room for the instruction
+	var modrm int = cast(int, data[byteLoc - 1])
+	var reg int = (modrm >> 3) & 7
+	var op int = cast(int, data[byteLoc - 2])
+	var ok bool = (modrm & 0xc7) == 0x05
+	if kind == R_X86_64_GOTTPOFF || kind == R_X86_64_CODE_5_GOTTPOFF {
+		var rex int = cast(int, data[byteLoc - back])
+		var rr int = (rex >> 2) & 1
+		ok = ok && (rex == 0x48 || rex == 0x4c)
+		if kind == R_X86_64_CODE_5_GOTTPOFF {
+			ok = ok && data[byteLoc - 4] == 0x0f && data[byteLoc - 3] == 0x38 && op == 0x8b
+			if ok {
+				data[byteLoc - 5] = 0x2e
+				data[byteLoc - 4] = 0x2e
+				data[byteLoc - 3] = cast(uint8, 0x48 | rr)
+				data[byteLoc - 2] = 0xc7
+			}
+		} else if ok && op == 0x8b {
+			data[byteLoc - 3] = cast(uint8, 0x48 | rr)
+			data[byteLoc - 2] = 0xc7
+		} else if ok && op == 0x03 && reg == 4 {
+			data[byteLoc - 3] = cast(uint8, 0x48 | rr)
+			data[byteLoc - 2] = 0x81
+		} else if ok && op == 0x03 {
+			data[byteLoc - 3] = cast(uint8, 0x48 | rr | (rr << 2))
+			data[byteLoc - 2] = 0x8d
+			data[byteLoc - 1] = cast(uint8, 0x80 | (reg << 3) | reg)
+			writeU32(data, byteLoc, v)
+			return ""
+		} else {
+			ok = false
+		}
+	} else if kind == R_X86_64_CODE_4_GOTTPOFF {
+		var p int = cast(int, data[byteLoc - 3])
+		ok = ok && data[byteLoc - 4] == 0xd5 && (p & 0x88) == 0x08 && (op == 0x8b || op == 0x03)
+		if ok {
+			data[byteLoc - 3] = cast(uint8, (p & 0xbb) | ((p & 0x44) >> 2))
+			if op == 0x8b { data[byteLoc - 2] = 0xc7 } else { data[byteLoc - 2] = 0x81 }
+		}
+	} else {
+		var p0 int = cast(int, data[byteLoc - 5])
+		var p1 int = cast(int, data[byteLoc - 4])
+		var p2 int = cast(int, data[byteLoc - 3])
+		var r3 bool = (p0 & 0x80) == 0
+		var r4 bool = (p0 & 0x10) == 0
+		ok = ok && data[byteLoc - 6] == 0x62 && (p0 & 7) == 4 && (p1 & 0x83) == 0x80
+		if ok && (op == 0x03 || (op == 0x01 && (p2 & 0x10) != 0)) {
+			var np0 int = p0 | 0x90
+			if r3 { np0 = np0 & 0xdf }
+			if r4 { np0 = np0 | 0x08 }
+			data[byteLoc - 5] = cast(uint8, np0)
+			data[byteLoc - 2] = 0x81
+		} else if ok && op == 0x8b && (p2 & 0x14) == 0 {
+			var rex2 int = 0x08
+			if r3 { rex2 = rex2 | 0x01 }
+			if r4 { rex2 = rex2 | 0x10 }
+			data[byteLoc - 6] = 0x2e
+			data[byteLoc - 5] = 0x2e
+			data[byteLoc - 4] = 0xd5
+			data[byteLoc - 3] = cast(uint8, rex2)
+			data[byteLoc - 2] = 0xc7
+		} else {
+			ok = false
+		}
+	}
+	if !ok { return tlsIeInsnError(kind, symName) }
+	data[byteLoc - 1] = cast(uint8, 0xc0 | reg)
+	writeU32(data, byteLoc, v)
+	return ""
+}
+
+// tlsIeInsnError returns the error for an x86-64 initial-exec relocation of kind against symName
+// on an instruction relaxX64TlsIe cannot rewrite.
+func tlsIeInsnError(kind int, symName *[]readonly char) @[]readonly char {
+	var what *[]readonly char =
+		"R_X86_64_GOTTPOFF on an instruction other than a 64-bit MOV or ADD of a "
+				"RIP-relative operand, for "
+	if kind == R_X86_64_CODE_4_GOTTPOFF {
+		what = "R_X86_64_CODE_4_GOTTPOFF on an instruction other than a REX2 64-bit MOV or ADD of a "
+				"RIP-relative operand, for "
+	}
+	if kind == R_X86_64_CODE_5_GOTTPOFF {
+		what = "R_X86_64_CODE_5_GOTTPOFF on an instruction other than a 64-bit MOVRS of a RIP-relative "
+				"operand, for "
+	}
+	if kind == R_X86_64_CODE_6_GOTTPOFF {
+		what = "R_X86_64_CODE_6_GOTTPOFF on an instruction other than an EVEX 64-bit ADD into a register "
+				"or MOVRS of a RIP-relative operand, for "
+	}
+	return buf.Concat(what, symName)
+}

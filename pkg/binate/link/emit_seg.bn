@@ -14,7 +14,9 @@ import "pkg/stdx/slices"
 // are the segment's first byte in VMA / LMA (Paddr is the load address; Vaddr the run
 // address — equal for the ordinary LMA==VMA case).  FileSz counts only file-backed
 // bytes (a NOBITS .bss contributes to MemSz but not FileSz); DataOff is the file
-// offset the writer assigns to the Paddr byte.  Secs indexes the sections slice.
+// offset the writer assigns to the Paddr byte.  Secs indexes the sections slice.  Empty
+// indexes the truly-empty sections the segment takes -- no bytes and no memory, so the writer
+// leaves them out -- whose symbols' static base (R_ARM_SBREL32's) is the segment's.
 type outSeg struct {
 	Ptype   int // ELF p_type: PT_LOAD for auto-derived; a driver's declared type for explicit PHDRS
 	Flags   int
@@ -25,6 +27,7 @@ type outSeg struct {
 	MemSz   uint64
 	DataOff int
 	Secs    @[]int
+	Empty   @[]int
 }
 
 // deriveSegments groups sections into PT_LOAD segments in LMA-ascending order.  A new
@@ -34,7 +37,11 @@ type outSeg struct {
 // distinct memory region — coalescing across it would inflate the file by the gap).
 // Otherwise the section extends the current segment, unioning its permissions and
 // growing the file/memory spans.  bss sections carry no file bytes, so they grow only
-// MemSz.  Returns the segments; the caller assigns file offsets.
+// MemSz.  A truly-empty section that continues the current segment's run (the same delta, less
+// than a page past it) is in its Empty, whatever its own flags, as lld gives an empty section
+// the flags of the one before it and so puts it in that one's segment (with --no-rosegment,
+// as code and read-only data share a segment here).  Returns the segments; the caller assigns
+// file offsets.
 func deriveSegments(sections @[]OutputSection) @[]outSeg {
 	// LMA-ascending order of section indices (stable insertion sort — n is tiny, and
 	// sections at equal LMA keep creation order).
@@ -53,15 +60,10 @@ func deriveSegments(sections @[]OutputSection) @[]outSeg {
 	var segs @[]outSeg = make_slice(outSeg, 0)
 	for oi := 0; oi < len(order); oi++ {
 		var idx int = order[oi]
-		// Skip a truly-empty section — no memory reserved and no bytes.  A scripted
-		// driver commonly opens .rodata/.data/.bss whose Place globs match nothing (a
-		// program with only .text); such a section needs no segment, and an empty
-		// PT_LOAD (memsz 0) is degenerate.  A NOBITS .bss with Size>0 reserves memory
-		// and is NOT empty, so it is kept.
-		if sections[idx].Size == cast(uint64, 0) && len(sections[idx].Data) == 0 { continue }
 		if isTbss(sections[idx]) { continue } // in each thread's copy of the template, not the image
 		var wr bool = (sections[idx].Flags & SF_WRITE) != 0
 		var delta uint64 = sections[idx].Addr - sections[idx].Lma
+		var continues bool = false // the same delta as the current segment, less than a page past it
 		var startNew bool = true
 		if len(segs) > 0 {
 			var li int = len(segs) - 1
@@ -69,9 +71,21 @@ func deriveSegments(sections @[]OutputSection) @[]outSeg {
 			var prevLmaEnd uint64 = segs[li].Paddr + segs[li].MemSz
 			var gap uint64 = cast(uint64, 0)
 			if sections[idx].Lma > prevLmaEnd { gap = sections[idx].Lma - prevLmaEnd }
-			if wr == gwr && delta == segs[li].Delta && gap < cast(uint64, linkPageSize) {
-				startNew = false
+			continues = delta == segs[li].Delta && gap < cast(uint64, linkPageSize)
+			if wr == gwr && continues { startNew = false }
+		}
+		// A truly-empty section — no memory reserved and no bytes — starts no segment.  A
+		// scripted driver commonly opens .rodata/.data/.bss whose Place globs match nothing (a
+		// program with only .text); such a section needs no segment, and an empty PT_LOAD
+		// (memsz 0) is degenerate.  The current segment records one that continues it, for the
+		// symbols in it.  A NOBITS .bss with Size>0 reserves memory and is NOT empty, so it is
+		// kept.
+		if sections[idx].Size == cast(uint64, 0) && len(sections[idx].Data) == 0 {
+			if continues {
+				var ci int = len(segs) - 1
+				segs[ci].Empty = slices.Append[int](segs[ci].Empty, idx)
 			}
+			continue
 		}
 		if startNew {
 			var sg outSeg
@@ -84,6 +98,7 @@ func deriveSegments(sections @[]OutputSection) @[]outSeg {
 			sg.MemSz = 0
 			sg.DataOff = 0
 			sg.Secs = make_slice(int, 0)
+			sg.Empty = make_slice(int, 0)
 			segs = slices.Append[outSeg](segs, sg)
 		}
 		var li int = len(segs) - 1
@@ -117,8 +132,9 @@ func congruentAtLeast(minOff int, vaddr uint64, page int) int {
 // p_type and p_flags and the sections assigned to it.  Each segment's members must share
 // one VMA−LMA delta (a PT_LOAD maps a single file range affinely, so p_vaddr−p_paddr is
 // constant within it); a non-empty section assigned to no segment is a hard error (strict
-// orphan).  Empty members / segments contribute nothing.  Returns the segments and "" on
-// success, or an empty slice and a non-empty error.
+// orphan).  An empty member contributes nothing but its place in the segment's Empty, and an
+// all-empty segment nothing.  Returns the segments and "" on success, or an empty slice and a
+// non-empty error.
 func segmentsFromExplicit(sections @[]OutputSection,
 		segStates @[]segState) (@[]outSeg, @[]readonly char) {
 	var none @[]outSeg = make_slice(outSeg, 0)
@@ -133,6 +149,7 @@ func segmentsFromExplicit(sections @[]OutputSection,
 		sg.MemSz = 0
 		sg.DataOff = 0
 		sg.Secs = make_slice(int, 0)
+		sg.Empty = make_slice(int, 0)
 		var found bool = false
 		var vaddr uint64 = cast(uint64, 0)
 		var paddr uint64 = cast(uint64, 0)
@@ -148,8 +165,12 @@ func segmentsFromExplicit(sections @[]OutputSection,
 			// membership, e.g. RELRO, is not modeled.)
 			if assigned[idx] { return none, "a section is assigned to more than one segment" }
 			assigned[idx] = true
-			// A truly-empty section reserves nothing; it needs no place in the segment.
-			if sections[idx].Size == cast(uint64, 0) && len(sections[idx].Data) == 0 { continue }
+			// A truly-empty section reserves nothing; it needs no place in the segment, which
+			// records it for the symbols in it.
+			if sections[idx].Size == cast(uint64, 0) && len(sections[idx].Data) == 0 {
+				sg.Empty = slices.Append[int](sg.Empty, idx)
+				continue
+			}
 			var d uint64 = sections[idx].Addr - sections[idx].Lma
 			if !found {
 				vaddr = sections[idx].Addr

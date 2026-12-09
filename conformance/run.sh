@@ -5,7 +5,11 @@
 # Optional filters select tests by substring match (e.g. "040" or "recursive").
 #
 # Environment:
-#   BINATE_FLAGS    Extra flags passed to the Binate compiler (e.g. "-g" for debug info)
+#   BINATE_FLAGS      Extra flags passed to the Binate compiler (e.g. "-g" for debug info)
+#   CONF_MAX_RSS_MB   Fail a test, killing it, when one of its processes -- the compiler, its
+#                     clang or linker, the program -- holds more than this many MB resident
+#   CONF_MAX_SECONDS  Fail a test, killing it, when it runs longer than this many seconds
+#                     (both looked at once a second, scripts/lib/proc-guard.sh; unset, no limit)
 #
 # Modes (chains of: builder=resolved BUILDER_VERSION binary,
 # comp=compiler from current tree, int=bytecode VM).  The first
@@ -182,6 +186,11 @@ expand_set() {
 # macOS dev and Linux CI.  Function lives in a shared lib so
 # the hygiene smoke can test it independently.
 . "$(dirname "$0")/../scripts/lib/strip-signal-msgs.sh"
+. "$(dirname "$0")/../scripts/lib/proc-guard.sh"
+if ! guard_budget_ok "${CONF_MAX_RSS_MB:-}" || ! guard_budget_ok "${CONF_MAX_SECONDS:-}"; then
+    echo "error: CONF_MAX_RSS_MB and CONF_MAX_SECONDS take a whole number (MB, seconds)" >&2
+    exit 2
+fi
 
 # Try mode set file first, then comma-separated list
 MODES="$(expand_set "$MODE" 2>/dev/null)" || {
@@ -279,8 +288,22 @@ fi
 # Run setup (build step for compiled modes)
 runner_setup
 
+# The per-test budgets, if any: a test that breaks one is killed and fails, its reason in
+# GUARD_REPORT.
+GUARD_MAX_RSS_MB="${CONF_MAX_RSS_MB:-}"
+GUARD_MAX_SECONDS="${CONF_MAX_SECONDS:-}"
+GUARD_REPORT=""
+if [ -n "$GUARD_MAX_RSS_MB$GUARD_MAX_SECONDS" ]; then
+    GUARD_REPORT="$(mktemp "${TMPDIR:-/tmp}/binate_conform_guard_XXXXXX")"
+fi
+
+# guard_reason prints why the guard killed the last test, or nothing.
+guard_reason() {
+    if [ -n "$GUARD_REPORT" ]; then cat "$GUARD_REPORT"; fi
+}
+
 # Ensure cleanup runs on exit
-trap 'runner_cleanup' EXIT
+trap 'runner_cleanup; [ -n "$GUARD_REPORT" ] && rm -f "$GUARD_REPORT"' EXIT
 
 passed=0
 failed=0
@@ -335,18 +358,23 @@ run_test() {
 
     set_check_nil_env "$name"
     t_start=$(date +%s)
-    actual=$(runner_exec "$bn" "$root")
+    actual=$(guard_run runner_exec "$bn" "$root")
     rc=$?
+    killed=$(guard_reason)
     actual=$(strip_signal_msgs "$actual")
     t_end=$(date +%s)
     elapsed=$((t_end - t_start))
 
     # The program must exit 0, unless a ${name}.aborts marker says the test
     # pins a defined abort: then it must exit non-zero (and not by the runner's
-    # timeout, 124), after printing exactly the expected output.
+    # timeout, 124), after printing exactly the expected output.  A test the
+    # guard killed fails whatever it printed.
     status_ok=true
     status_msg=""
-    if [ -f "$SCRIPT_DIR/${name}.aborts" ]; then
+    if [ -n "$killed" ]; then
+        status_ok=false
+        status_msg="killed: over its $killed"
+    elif [ -f "$SCRIPT_DIR/${name}.aborts" ]; then
         if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then
             status_ok=false
             status_msg="exit status $rc; a .aborts test must abort"
@@ -419,8 +447,9 @@ run_error_test() {
 
     set_check_nil_env "$name"
     t_start=$(date +%s)
-    actual=$(runner_exec "$bn" "$root")
+    actual=$(guard_run runner_exec "$bn" "$root")
     rc=$?
+    killed=$(guard_reason)
     actual=$(strip_signal_msgs "$actual")
     t_end=$(date +%s)
     elapsed=$((t_end - t_start))
@@ -432,7 +461,10 @@ run_error_test() {
     # (status 124) hung instead of terminating.
     all_found=true
     missing=""
-    if [ "$rc" -eq 0 ]; then
+    if [ -n "$killed" ]; then
+        all_found=false
+        missing="(killed: over its $killed)"
+    elif [ "$rc" -eq 0 ]; then
         all_found=false
         missing="(exited 0; an .error test must fail)"
     elif [ "$rc" -eq 124 ]; then

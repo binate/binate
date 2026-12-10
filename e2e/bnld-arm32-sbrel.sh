@@ -7,8 +7,10 @@
 # image `bnld -target linux-arm32` links, and the one the bare-metal driver
 # (drivers/baremetal-arm.bn) lays out, are read back with od: each SBREL word must be its
 # symbol's address less the p_vaddr of the PT_LOAD holding it, t's being the first segment,
-# which starts at the ELF headers it maps.  An `(SBREL)` word for a weak symbol nothing defines,
-# which has no static base, fails the link.
+# which starts at the ELF headers it maps.  The bounds of a preinit array the link does not have
+# are at the ELF headers (0x10000 for linux-arm32), as lld defines them, so their `(SBREL)` words
+# read 0.  An `(SBREL)` word for a weak symbol nothing defines, which has no static base, fails
+# the link.
 # Exit 0 on pass; non-zero on any failure.
 set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -21,12 +23,17 @@ fi
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/binate_e2e_bnld_sbrel.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
+# One gen2 compiles both tools (each build script would otherwise build its own).
+GEN2_BNC="$TMP/gen2-bnc"
+if ! "$BINATE_DIR/scripts/build-bnc.sh" -o "$GEN2_BNC" > "$TMP/build_bnc.log" 2>&1; then
+    echo "FAIL: could not build bnc" >&2; cat "$TMP/build_bnc.log" >&2; exit 1
+fi
 BNAS="$TMP/bnas"
-if ! "$BINATE_DIR/scripts/build-bnas.sh" -o "$BNAS" > "$TMP/build_bnas.log" 2>&1; then
+if ! "$BINATE_DIR/scripts/build-bnas.sh" --bnc "$GEN2_BNC" -o "$BNAS" > "$TMP/build_bnas.log" 2>&1; then
     echo "FAIL: could not build bnas" >&2; cat "$TMP/build_bnas.log" >&2; exit 1
 fi
 BNLD="$TMP/bnld"
-if ! "$BINATE_DIR/scripts/build-bnld.sh" -o "$BNLD" > "$TMP/build_bnld.log" 2>&1; then
+if ! "$BINATE_DIR/scripts/build-bnld.sh" --bnc "$GEN2_BNC" -o "$BNLD" > "$TMP/build_bnld.log" 2>&1; then
     echo "FAIL: could not build bnld" >&2; cat "$TMP/build_bnld.log" >&2; exit 1
 fi
 IFACE_DIRS="$("$BINATE_DIR/scripts/binate-paths.sh" --iface --base "$BINATE_DIR")"
@@ -106,6 +113,34 @@ if ! "$BNLD" -target linux-arm32 -o "$TMP/linux" "$TMP/sb.o" > "$TMP/linux.log" 
 fi
 check linux $((0x10000))
 echo "PASS: linux-arm32 measures R_ARM_SBREL32 from the start of its target's segment"
+
+cat > "$TMP/noarr.s" <<'EOF'
+.arch arm32
+.section text
+.global _start
+_start:
+    bx lr
+.section data
+.uint32 0x5a17c0de
+.uint32 __preinit_array_start
+.uint32 __preinit_array_start(SBREL)
+.uint32 __preinit_array_end(SBREL)
+EOF
+if ! "$BNAS" -arch arm32 -o "$TMP/noarr.o" "$TMP/noarr.s" > "$TMP/noarr.asm.log" 2>&1; then
+    echo "FAIL: bnas could not assemble noarr.s" >&2; cat "$TMP/noarr.asm.log" >&2; exit 1
+fi
+if ! "$BNLD" -target linux-arm32 -o "$TMP/noarr" "$TMP/noarr.o" > "$TMP/noarr.log" 2>&1; then
+    echo "FAIL: bnld -target linux-arm32 with no preinit array" >&2; cat "$TMP/noarr.log" >&2; exit 1
+fi
+_k="$(word_index "$TMP/noarr")"
+if [ -z "$_k" ]; then echo "FAIL: noarr holds no marker word" >&2; exit 1; fi
+_o=$(((_k + 1) * 4))
+if [ "$(u32_at "$TMP/noarr" "$_o")" != $((0x10000)) ] || [ "$(u32_at "$TMP/noarr" $((_o + 4)))" != 0 ] ||
+        [ "$(u32_at "$TMP/noarr" $((_o + 8)))" != 0 ]; then
+    echo "FAIL: the missing preinit array's bounds are not at the ELF headers (0x10000), read 0" >&2
+    exit 1
+fi
+echo "PASS: a missing array's bounds are at the ELF headers, whose static base they read as 0"
 
 if ! "$BNLD" -driver "$BINATE_DIR/drivers/baremetal-arm.bn" -I "$IFACE_DIRS" \
         --impl-path "$IMPL_DIRS" -target arm32-baremetal -o "$TMP/bare" "$TMP/sb.o" \

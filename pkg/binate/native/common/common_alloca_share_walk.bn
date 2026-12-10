@@ -1,0 +1,434 @@
+package "pkg/binate/native/common"
+
+import "pkg/std/containers/vec"
+
+// The shared slots' interference found by walks, one way planSharedAllocasWithin finds it
+// (common_alloca_share.bn).  A walk forward from each slot's accesses finds the reachable
+// blocks the slot is live into; a scan of each block's events from those finds the slots
+// live at each access; and a walk back from each load its own block does not decide
+// finds whether the slot may be unwritten there.  The work and the storage follow the
+// number of (block, slot) pairs live and of slots live at the accesses, where the
+// bitsets' follow the number of blocks times the number of slots.  Both find the
+// dataflows' solutions, so they make the same interference and the same plan.
+
+// sharedAllocaWalks counts the plans made from the walks, so a test can see which way a
+// plan was made.
+var sharedAllocaWalks int
+
+// keyedLists groups numbered entries by key: those of key k are at[lo[k]:lo[k + 1]], in
+// the order they were numbered.
+type keyedLists struct {
+	lo @[]int
+	at @[]int
+}
+
+// groupByKey groups the entries 0..keys.Len()-1 by their keys, each in 0..n-1.
+func groupByKey(keys @vec.Vec[int], n int) @keyedLists {
+	var g @keyedLists = make(keyedLists)
+	g.lo = make_slice(int, n + 1)
+	for e := 0; e < keys.Len(); e++ {
+		var k int = keys.Get(e)
+		g.lo[k + 1] = g.lo[k + 1] + 1
+	}
+	for k := 0; k < n; k++ { g.lo[k + 1] = g.lo[k + 1] + g.lo[k] }
+	var next @[]int = make_slice(int, n)
+	for k := 0; k < n; k++ { next[k] = g.lo[k] }
+	g.at = make_slice(int, keys.Len())
+	for e := 0; e < keys.Len(); e++ {
+		var k int = keys.Get(e)
+		g.at[next[k]] = e
+		next[k] = next[k] + 1
+	}
+	return g
+}
+
+// lastEvents records, for each key (a slot, or a scope) and each block with an event of
+// a kind for it, the index of the last such event among the block's slotEvents, the
+// entries grouped by key once all are noted (byKey).
+type lastEvents struct {
+	key     @vec.Vec[int]
+	block   @vec.Vec[int]
+	idx     @vec.Vec[int]
+	atBlock @[]int
+	at      @[]int
+	byKey   @keyedLists
+}
+
+// newLastEvents returns an empty record over n keys.
+func newLastEvents(n int) @lastEvents {
+	var le @lastEvents = make(lastEvents)
+	le.key = vec.New[int]()
+	le.block = vec.New[int]()
+	le.idx = vec.New[int]()
+	le.atBlock = make_slice(int, n)
+	le.at = make_slice(int, n)
+	for k := 0; k < n; k++ { le.atBlock[k] = -1 }
+	return le
+}
+
+// note records an event of key at index i of block b, the blocks taken in order.
+func (le @lastEvents) note(key int, b int, i int) {
+	if le.atBlock[key] == b {
+		le.idx.Set(le.at[key], i)
+		return
+	}
+	le.atBlock[key] = b
+	le.at[key] = le.key.Len()
+	le.key.Push(key)
+	le.block.Push(b)
+	le.idx.Push(i)
+}
+
+// mark sets tags[b] to tag and idxs[b] to the last event's index for each block b with
+// an event of key.
+func (le @lastEvents) mark(key int, tags @[]int, idxs @[]int, tag int) {
+	for e := le.byKey.lo[key]; e < le.byKey.lo[key + 1]; e++ {
+		var at int = le.byKey.at[e]
+		tags[le.block.Get(at)] = tag
+		idxs[le.block.Get(at)] = le.idx.Get(at)
+	}
+}
+
+// shareGraph is the slots' interference as the walks find it: the slots each slot k
+// interferes with (adj[lo[k]:lo[k + 1]], in no order, some maybe more than once), the
+// slots loaded where they may be unwritten (alone: they interfere with every slot),
+// and the order of the slots' first accesses.
+type shareGraph struct {
+	lo    @[]int
+	adj   @[]int
+	alone @[]bool
+	order @[]int
+}
+
+// shareWalk is walkInterference's state: each slot's scope (scopeOf, its index in
+// byScope, 0 for none) and the order the walks take the slots in (walkOrder, each
+// scope's together), each slot's last accesses and whole writes and each scope's last
+// ends in each block, per-block tags and indexes marking those of the slot or scope
+// being walked, what the scan finds (the edges eFrom -> eTo, the alone slots, the
+// first-access order, the loads pending a walk back), and the steps taken.
+type shareWalk struct {
+	s         @allocaShare
+	scopeOf   @[]int
+	walkOrder @[]int
+	accs      @lastEvents
+	wholes    @lastEvents
+	ends      @lastEvents
+	accTag    @[]int
+	accIdx    @[]int
+	wholeTag  @[]int
+	wholeIdx  @[]int
+	endTag    @[]int
+	endIdx    @[]int
+	eFrom     @vec.Vec[int]
+	eTo       @vec.Vec[int]
+	alone     @[]bool
+	order     @vec.Vec[int]
+	pendSlot  @vec.Vec[int]
+	pendBlock @vec.Vec[int]
+	steps     int
+	budget    int
+}
+
+// newShareWalk returns the walks' state over s, with budget steps.
+func newShareWalk(s @allocaShare, budget int) @shareWalk {
+	var w @shareWalk = make(shareWalk)
+	w.s = s
+	w.budget = budget
+	var n int = len(s.ids)
+	var nb int = len(s.f.Blocks)
+	w.scopeOf = make_slice(int, n)
+	var order @vec.Vec[int] = vec.New[int]()
+	for sc := 1; sc < len(s.byScope); sc++ {
+		var slots @vec.Vec[int] = s.byScope[sc]
+		if slots == nil { continue }
+		for i := 0; i < slots.Len(); i++ {
+			w.scopeOf[slots.Get(i)] = sc
+			order.Push(slots.Get(i))
+		}
+	}
+	for k := 0; k < n; k++ {
+		if w.scopeOf[k] == 0 { order.Push(k) }
+	}
+	w.walkOrder = order.Items()
+	w.accs = newLastEvents(n)
+	w.wholes = newLastEvents(n)
+	w.ends = newLastEvents(len(s.byScope))
+	for bi := 0; bi < nb; bi++ {
+		var ev @slotEvents = s.events[bi]
+		for j := 0; j < ev.kind.Len(); j++ {
+			var kind int = ev.kind.Get(j)
+			if kind == EV_END {
+				w.ends.note(ev.slot.Get(j), bi, j)
+				continue
+			}
+			w.accs.note(ev.slot.Get(j), bi, j)
+			if kind == EV_WHOLE { w.wholes.note(ev.slot.Get(j), bi, j) }
+		}
+	}
+	w.accs.byKey = groupByKey(w.accs.key, n)
+	w.wholes.byKey = groupByKey(w.wholes.key, n)
+	w.ends.byKey = groupByKey(w.ends.key, len(s.byScope))
+	w.accTag = make_slice(int, nb)
+	w.accIdx = make_slice(int, nb)
+	w.wholeTag = make_slice(int, nb)
+	w.wholeIdx = make_slice(int, nb)
+	w.endTag = make_slice(int, nb)
+	w.endIdx = make_slice(int, nb)
+	w.eFrom = vec.New[int]()
+	w.eTo = vec.New[int]()
+	w.alone = make_slice(bool, n)
+	w.order = vec.New[int]()
+	w.pendSlot = vec.New[int]()
+	w.pendBlock = vec.New[int]()
+	return w
+}
+
+// walkInterference returns the slots' interference as the walks find it, or nil once
+// they have taken more than budget steps.
+func (s @allocaShare) walkInterference(budget int) @shareGraph {
+	var w @shareWalk = newShareWalk(s, budget)
+	var pairBlock @vec.Vec[int] = vec.New[int]()
+	var pairSlot @vec.Vec[int] = vec.New[int]()
+	if !w.liveInto(pairBlock, pairSlot) { return nil }
+	if !w.scan(groupByKey(pairBlock, len(s.f.Blocks)), pairSlot) { return nil }
+	if !w.unwritten() { return nil }
+	// A slot alone is placed against every slot placed before it, and every slot
+	// against each alone one placed before it.
+	var n int = len(s.ids)
+	var nAlone int = 0
+	for k := 0; k < n; k++ {
+		if w.alone[k] { nAlone++ }
+	}
+	if nAlone > 0 && (w.budget - w.steps) / nAlone < n { return nil }
+	var g @shareGraph = make(shareGraph)
+	var adj @keyedLists = groupByKey(w.eFrom, n)
+	g.lo = adj.lo
+	g.adj = make_slice(int, len(adj.at))
+	for e := 0; e < len(adj.at); e++ { g.adj[e] = w.eTo.Get(adj.at[e]) }
+	g.alone = w.alone
+	g.order = w.order.Items()
+	return g
+}
+
+// markEnds marks the blocks ending scope sc (endTag, endIdx) unless sc is the one marked
+// last (marked), and returns the scope marked now.
+func (w @shareWalk) markEnds(sc int, marked int) int {
+	if sc == 0 || sc == marked { return marked }
+	w.ends.mark(sc, w.endTag, w.endIdx, sc)
+	return sc
+}
+
+// endsAfter reports whether block b ends scope sc (marked) after index i.
+func (w @shareWalk) endsAfter(b int, sc int, i int) bool {
+	return sc > 0 && w.endTag[b] == sc && w.endIdx[b] > i
+}
+
+// liveInto finds the reachable blocks each slot is live into, as (block, slot) pairs
+// (pairBlock, pairSlot), and reports false once past the budget.  A slot is live out of
+// a block whose last event of it is an access; live into each reachable successor of a
+// block it is live out of; and live out of a block it is live into with no access of it
+// and no end of its scope.
+func (w @shareWalk) liveInto(pairBlock @vec.Vec[int], pairSlot @vec.Vec[int]) bool {
+	var visit @[]int = make_slice(int, len(w.s.f.Blocks))
+	var stack @vec.Vec[int] = vec.New[int]()
+	var marked int = 0
+	for o := 0; o < len(w.walkOrder); o++ {
+		var k int = w.walkOrder[o]
+		var sc int = w.scopeOf[k]
+		marked = w.markEnds(sc, marked)
+		w.accs.mark(k, w.accTag, w.accIdx, k + 1)
+		var g @keyedLists = w.accs.byKey
+		for e := g.lo[k]; e < g.lo[k + 1]; e++ {
+			var at int = g.at[e]
+			var b int = w.accs.block.Get(at)
+			if w.endsAfter(b, sc, w.accIdx[b]) { continue }
+			if !w.liveFrom(b, k, sc, visit, stack, pairBlock, pairSlot) { return false }
+			for stack.Len() > 0 {
+				t, _ := stack.Pop()
+				if !w.liveFrom(t, k, sc, visit, stack, pairBlock, pairSlot) { return false }
+			}
+		}
+	}
+	return true
+}
+
+// liveFrom makes slot k (scope sc) live into each reachable successor of block b that
+// does not hold it yet (visit), pushing onto stack those it is also live out of, and
+// reports false once past the budget.
+func (w @shareWalk) liveFrom(b int, k int, sc int, visit @[]int, stack @vec.Vec[int],
+		pairBlock @vec.Vec[int], pairSlot @vec.Vec[int]) bool {
+	var succs @[]int = w.s.cfg.succs[b]
+	var tag int = k + 1
+	for i := 0; i < len(succs); i++ {
+		var t int = succs[i]
+		if !w.s.cfg.reachable[t] || visit[t] == tag { continue }
+		visit[t] = tag
+		pairBlock.Push(t)
+		pairSlot.Push(k)
+		w.steps = w.steps + 1
+		if w.steps > w.budget { return false }
+		if w.accTag[t] == tag || (sc > 0 && w.endTag[t] == sc) { continue }
+		stack.Push(t)
+	}
+	return true
+}
+
+// scan goes over each block's events from the slots live into it (live, over pairSlot),
+// as the bitsets' interference does: an access of a slot interferes with each slot live
+// there, and an end of a scope ends its slots.  A load of a slot after an end of its
+// scope in its block, with no whole write of it since, makes the slot alone; one with
+// neither before it in its block is left to a walk back (pendSlot, pendBlock).  Reports
+// false once past the budget.
+func (w @shareWalk) scan(live @keyedLists, pairSlot @vec.Vec[int]) bool {
+	var s @allocaShare = w.s
+	var n int = len(s.ids)
+	var nb int = len(s.f.Blocks)
+	var cur @[]int = make_slice(int, n)
+	var curTag @[]int = make_slice(int, n)
+	var wholeAt @[]int = make_slice(int, n)
+	var wholeIdxAt @[]int = make_slice(int, n)
+	var endAt @[]int = make_slice(int, len(s.byScope))
+	var endIdxAt @[]int = make_slice(int, len(s.byScope))
+	var pendTag @[]int = make_slice(int, n)
+	var seen @[]bool = make_slice(bool, n)
+	for bi := 0; bi < nb; bi++ {
+		var tag int = bi + 1
+		var nl int = 0
+		for e := live.lo[bi]; e < live.lo[bi + 1]; e++ {
+			var k int = pairSlot.Get(live.at[e])
+			cur[nl] = k
+			nl++
+			curTag[k] = tag
+		}
+		var ev @slotEvents = s.events[bi]
+		for j := 0; j < ev.kind.Len(); j++ {
+			var kind int = ev.kind.Get(j)
+			var k int = ev.slot.Get(j)
+			w.steps = w.steps + 1 + nl
+			if w.steps > w.budget { return false }
+			if kind == EV_END {
+				endAt[k] = tag
+				endIdxAt[k] = j
+				var kept int = 0
+				for i := 0; i < nl; i++ {
+					if w.scopeOf[cur[i]] == k {
+						curTag[cur[i]] = 0
+					} else {
+						cur[kept] = cur[i]
+						kept++
+					}
+				}
+				nl = kept
+				continue
+			}
+			if kind == EV_LOAD && !w.alone[k] {
+				var wi int = -1
+				if wholeAt[k] == tag { wi = wholeIdxAt[k] }
+				var ei int = -1
+				if w.scopeOf[k] > 0 && endAt[w.scopeOf[k]] == tag { ei = endIdxAt[w.scopeOf[k]] }
+				if ei > wi {
+					w.alone[k] = true
+				} else if wi < 0 && pendTag[k] != tag {
+					pendTag[k] = tag
+					w.pendSlot.Push(k)
+					w.pendBlock.Push(bi)
+				}
+			}
+			if kind == EV_WHOLE {
+				wholeAt[k] = tag
+				wholeIdxAt[k] = j
+			}
+			for i := 0; i < nl; i++ {
+				if cur[i] == k { continue }
+				w.eFrom.Push(k)
+				w.eTo.Push(cur[i])
+				w.eFrom.Push(cur[i])
+				w.eTo.Push(k)
+			}
+			if curTag[k] != tag {
+				curTag[k] = tag
+				cur[nl] = k
+				nl++
+			}
+			if !seen[k] {
+				seen[k] = true
+				w.order.Push(k)
+			}
+		}
+	}
+	for k := 0; k < n; k++ {
+		if !seen[k] { w.order.Push(k) }
+	}
+	return true
+}
+
+// unwritten makes alone each slot with a load left to a walk back (scan) that may read
+// it unwritten, and reports false once past the budget.  It may when a walk back from
+// the load's block over blocks with no whole write of the slot and no end of its scope
+// reaches the entry (nothing is written when the function starts) or a block whose last
+// such event is an end.  A block the walk reaches that is unreachable counts as written,
+// as the bitsets' dataflow leaves it.  A block found written on entry stays so for the
+// slot's other loads.
+func (w @shareWalk) unwritten() bool {
+	var s @allocaShare = w.s
+	var n int = len(s.ids)
+	var pend @keyedLists = groupByKey(w.pendSlot, n)
+	var visit @[]int = make_slice(int, len(s.f.Blocks))
+	var stack @vec.Vec[int] = vec.New[int]()
+	var marked int = 0
+	for o := 0; o < len(w.walkOrder); o++ {
+		var k int = w.walkOrder[o]
+		if w.alone[k] || pend.lo[k] == pend.lo[k + 1] { continue }
+		var sc int = w.scopeOf[k]
+		marked = w.markEnds(sc, marked)
+		w.wholes.mark(k, w.wholeTag, w.wholeIdx, k + 1)
+		for e := pend.lo[k]; e < pend.lo[k + 1]; e++ {
+			var b int = w.pendBlock.Get(pend.at[e])
+			if visit[b] == k + 1 { continue }
+			var r int = w.unwrittenFrom(b, k, sc, visit, stack)
+			if r < 0 { return false }
+			if r > 0 {
+				w.alone[k] = true
+				break
+			}
+		}
+	}
+	return true
+}
+
+// unwrittenFrom reports whether slot k (scope sc) may be unwritten on entry to block b:
+// 1 if so, 0 if not, -1 once past the budget.  The blocks visit holds (tag k + 1) are
+// queued in this walk or found written on entry by an earlier one; stack is left empty.
+func (w @shareWalk) unwrittenFrom(b int, k int, sc int, visit @[]int, stack @vec.Vec[int]) int {
+	var tag int = k + 1
+	visit[b] = tag
+	stack.Push(b)
+	var found int = 0
+	for stack.Len() > 0 {
+		x, _ := stack.Pop()
+		if found != 0 { continue }
+		if x == 0 {
+			found = 1
+			continue
+		}
+		if !w.s.cfg.reachable[x] { continue }
+		var preds @vec.Vec[int] = w.s.preds[x]
+		w.steps = w.steps + 1 + preds.Len()
+		if w.steps > w.budget {
+			found = -1
+			continue
+		}
+		for i := 0; i < preds.Len() && found == 0; i++ {
+			var p int = preds.Get(i)
+			var wi int = -1
+			if w.wholeTag[p] == tag { wi = w.wholeIdx[p] }
+			if w.endsAfter(p, sc, wi) {
+				found = 1
+			} else if wi < 0 && visit[p] != tag {
+				visit[p] = tag
+				stack.Push(p)
+			}
+		}
+	}
+	return found
+}

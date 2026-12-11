@@ -1,0 +1,189 @@
+package "pkg/binate/link"
+
+import "pkg/binate/buf"
+
+// x86-64's general- and local-dynamic sequences, which bnld rewrites as lld and GNU ld rewrite them
+// in an executable (the only output bnld writes): a general-dynamic one into local-exec for the
+// program's own symbol, into initial-exec (the import's GOT slot, relocate_tls_ie.bn) for a shared
+// library's; a local-dynamic one into a load of the thread pointer, its DTPOFF32 / DTPOFF64 then
+// offsets from the thread pointer (relocateTls).  The reader pairs each TLSGD / TLSLD with the call
+// of __tls_get_addr after it (x64TlsCalls), checking the sequence's bytes, and drops the call's
+// relocation: a symbol only such calls reach needs no definition (InputSymbol.TlsCall).  The
+// sequences, from the lea's field at o:
+//   - general-dynamic, `66 48 8d 3d` lea rdi, [rip + x@tlsgd], then `66 66 48 e8` call
+//     __tls_get_addr@PLT (PLT32 or PC32) or `66 48 ff 15` call [rip + __tls_get_addr@GOTPCREL]
+//     (GOTPCRELX or GOTPCREL, -fno-plt): 16 bytes from o - 4;
+//   - local-dynamic, `48 8d 3d` lea rdi, [rip + x@tlsld], then `e8` call __tls_get_addr@PLT (12
+//     bytes from o - 3) or `ff 15` call [rip + __tls_get_addr@GOTPCREL] (13);
+//   - either in GCC's large model, the lea `48 8d 3d`, then `48 b8` movabs rax,
+//     __tls_get_addr@PLTOFF, `48 01 d8` add rax, rbx (or `4c 01 f8`, r15), `ff d0` call rax: 22
+//     bytes from o - 3, rewritten as GNU ld rewrites them (which takes no other register); lld 21
+//     writes the general-dynamic one without its fs prefix and rejects the local-dynamic one.
+
+// The x86-64 sequences x64TlsShape tells apart (0 for none).
+const (
+	x64TlsGdCall int = 1  // general-dynamic, 16 bytes
+	x64TlsGdLarge int = 2 // general-dynamic, GCC's large model, 22 bytes
+	x64TlsLdCall int = 3  // local-dynamic through a PLT call, 12 bytes
+	x64TlsLdGot int = 4   // local-dynamic through the GOT, 13 bytes
+	x64TlsLdLarge int = 5 // local-dynamic, GCC's large model, 22 bytes
+)
+
+// tlsGetAddrName is the function a general- or local-dynamic sequence calls.
+var tlsGetAddrName *[]readonly char = "__tls_get_addr"
+
+// bytesMatch reports whether d holds want at off.
+func bytesMatch(d *[]readonly uint8, off int, want *[]readonly uint8) bool {
+	if off < 0 || off + len(want) > len(d) { return false }
+	for i := 0; i < len(want); i++ { if d[off + i] != want[i] { return false } }
+	return true
+}
+
+// x64TlsShape returns the sequence the TLSGD or TLSLD relocation r of the x86-64 object obj opens
+// (x64TlsGd*, x64TlsLd*), by its bytes, whole in its section, and the call's relocation after it
+// (of __tls_get_addr), or 0.
+func x64TlsShape(obj @InputObject, r int) int {
+	var rel InputReloc = obj.Relocs[r]
+	if r + 1 >= len(obj.Relocs) || rel.SecIndex < 0 || rel.SecIndex >= len(obj.Sections) { return 0 }
+	var call InputReloc = obj.Relocs[r + 1]
+	if call.SecIndex != rel.SecIndex || !charsEqual(obj.Symbols[call.SymIndex].Name, tlsGetAddrName) {
+		return 0
+	}
+	// bnlint:allow managed-to-raw-assign - a view of the section's bytes, which obj keeps
+	var d *[]readonly uint8 = obj.Sections[rel.SecIndex].Data
+	var o int = cast(int, rel.Offset)
+	var at int = cast(int, call.Offset) - o // the call's field, from the lea's
+	var plt bool = call.Kind == R_X86_64_PLT32 || call.Kind == R_X86_64_PC32
+	var got bool = call.Kind == R_X86_64_GOTPCRELX || call.Kind == R_X86_64_GOTPCREL
+	var large bool = call.Kind == R_X86_64_PLTOFF64 && at == 6 &&
+			bytesMatch(d, o - 3, "\x48\x8d\x3d") && bytesMatch(d, o + 4, "\x48\xb8") &&
+			bytesMatch(d, o + 17, "\xff\xd0") &&
+			(bytesMatch(d, o + 14, "\x48\x01\xd8") || bytesMatch(d, o + 14, "\x4c\x01\xf8"))
+	if rel.Kind == R_X86_64_TLSGD {
+		if large { return x64TlsGdLarge }
+		if !bytesMatch(d, o - 4, "\x66\x48\x8d\x3d") || at != 8 || o + 12 > len(d) { return 0 }
+		if plt && bytesMatch(d, o + 4, "\x66\x66\x48\xe8") { return x64TlsGdCall }
+		if got && bytesMatch(d, o + 4, "\x66\x48\xff\x15") { return x64TlsGdCall }
+		return 0
+	}
+	if large { return x64TlsLdLarge }
+	if !bytesMatch(d, o - 3, "\x48\x8d\x3d") { return 0 }
+	if plt && at == 5 && o + 9 <= len(d) && bytesMatch(d, o + 4, "\xe8") { return x64TlsLdCall }
+	if got && at == 6 && o + 10 <= len(d) && bytesMatch(d, o + 4, "\xff\x15") { return x64TlsLdGot }
+	return 0
+}
+
+// x64TlsCalls checks each general- and local-dynamic sequence of the x86-64 object obj
+// (x64TlsShape) and drops its call's relocation (kind 0, which patches nothing), so that the
+// sequence's rewrite (relaxX64TlsDyn) has its bytes to itself; __tls_get_addr, when only such
+// calls reach it, is TlsCall.  Returns "" or why a TLSGD / TLSLD cannot be rewritten: it opens no
+// sequence lld or GNU ld rewrites (GNU ld: "TLS transition from R_X86_64_TLSGD to
+// R_X86_64_GOTTPOFF ... failed").
+func x64TlsCalls(obj @InputObject) @[]readonly char {
+	var dropped bool = false
+	for r := 0; r < len(obj.Relocs); r++ {
+		var k int = obj.Relocs[r].Kind
+		if k != R_X86_64_TLSGD && k != R_X86_64_TLSLD { continue }
+		if x64TlsShape(obj, r) == 0 {
+			var what *[]readonly char =
+				"a general-dynamic relocation not in a sequence bnld rewrites (lea rdi, [rip + x@tlsgd], "
+						"then a call of __tls_get_addr)"
+			if k == R_X86_64_TLSLD {
+				what = "a local-dynamic relocation not in a sequence bnld rewrites (lea rdi, [rip + "
+						"x@tlsld], then a call of __tls_get_addr)"
+			}
+			return tlsRelocError(what, k, obj.Symbols[obj.Relocs[r].SymIndex].Name, "", obj.Path)
+		}
+		obj.Relocs[r + 1].Kind = 0
+		dropped = true
+	}
+	if !dropped { return "" }
+	var used @[]bool = make_slice(bool, len(obj.Symbols))
+	for r := 0; r < len(obj.Relocs); r++ {
+		if obj.Relocs[r].Kind != 0 { used[obj.Relocs[r].SymIndex] = true }
+	}
+	for s := 0; s < len(obj.Symbols); s++ {
+		var sym InputSymbol = obj.Symbols[s]
+		if !used[s] && sym.SecIndex < 0 && !sym.Abs && !sym.Common &&
+				charsEqual(sym.Name, tlsGetAddrName) {
+			obj.Symbols[s].TlsCall = true
+		}
+	}
+	return ""
+}
+
+// isX64TlsDynReloc reports whether a relocation of kind, in an object for machine, belongs to an
+// x86-64 general- or local-dynamic sequence bnld rewrites (relaxX64TlsDyn), or is one of the
+// offsets in a local-dynamic block (DTPOFF32, DTPOFF64).
+func isX64TlsDynReloc(machine int, kind int) bool {
+	return machine == EM_X86_64 &&
+			(kind == R_X86_64_TLSGD || kind == R_X86_64_TLSLD || kind == R_X86_64_DTPOFF32 ||
+					kind == R_X86_64_DTPOFF64)
+}
+
+// relaxX64TlsDyn rewrites the x86-64 general- or local-dynamic sequence whose TLSGD / TLSLD field
+// (of kind, addend a) is at byteLoc in data, address p, its shape (x64TlsShape) told from the byte
+// after the field -- the call's form, or the large model's movabs -- as lld and GNU ld rewrite it.
+// A general-dynamic one becomes `64 48 8b 04 25 00 00 00 00` mov rax, fs:0 and, for the program's
+// own symbol (imp false, x its offset from the thread pointer), `48 8d 80` lea rax, [rax + x]; for
+// a shared library's (imp, x its slot), `48 03 05` add rax, [rip + slot] -- the large model's then
+// ending in GNU ld's `66 0f 1f 44 00 00` nopw.  A local-dynamic one becomes mov rax, fs:0 behind
+// the data16 prefixes (66) that fill it, or in the large model GNU ld's 13-byte nopw (66 66 66 66
+// 2e 0f 1f 84 00 00 00 00 00).  Returns "" or an error: the sequence past the section's bytes, a
+// general-dynamic addend other than the field's -4 (lld adds it to the offset or to the slot's
+// address, reading beside the slot; GNU ld drops it), or the field out of its 32 bits.
+func relaxX64TlsDyn(data @[]uint8, byteLoc int, kind int, imp bool, x int64, a int64, p uint64,
+		symName *[]readonly char) @[]readonly char {
+	var mov *[]readonly uint8 = "\x64\x48\x8b\x04\x25\x00\x00\x00\x00"
+	if byteLoc < 3 || byteLoc + 5 > len(data) {
+		return buf.Concat("a thread-local sequence past its section's end, for ", symName)
+	}
+	var next uint8 = data[byteLoc + 4] // e8 / ff (local-dynamic), 66 (general-dynamic), 48 (large)
+	var start int = byteLoc - 3
+	var n int = 22
+	if next == 0x66 {
+		start = byteLoc - 4
+		n = 16
+	} else if next == 0xe8 {
+		n = 12
+	} else if next == 0xff {
+		n = 13
+	}
+	if start + n > len(data) {
+		return buf.Concat("a thread-local sequence past its section's end, for ", symName)
+	}
+	if kind == R_X86_64_TLSLD {
+		if n == 22 {
+			var nop *[]readonly uint8 = "\x66\x66\x66\x66\x2e\x0f\x1f\x84\x00\x00\x00\x00\x00"
+			for i := 0; i < 13; i++ { data[start + i] = nop[i] }
+		} else {
+			for i := 0; i < n - 9; i++ { data[start + i] = 0x66 }
+		}
+		for i := 0; i < 9; i++ { data[start + n - 9 + i] = mov[i] }
+		return ""
+	}
+	if a != 0 - 4 {
+		return buf.Concat("a general-dynamic reference with an addend other than the field's -4, for ",
+				symName)
+	}
+	var v int64 = x
+	if imp { v = x - cast(int64, p) - cast(int64, start + 16 - byteLoc) }
+	if v < 0 - 0x80000000 || v > 0x7fffffff {
+		return buf.Concat("general-dynamic rewrite's field out of range for ", symName)
+	}
+	for i := 0; i < 9; i++ { data[start + i] = mov[i] }
+	data[start + 9] = 0x48
+	if imp {
+		data[start + 10] = 0x03
+		data[start + 11] = 0x05
+	} else {
+		data[start + 10] = 0x8d
+		data[start + 11] = 0x80
+	}
+	writeU32(data, start + 12, v)
+	if n == 22 {
+		var nop *[]readonly uint8 = "\x66\x0f\x1f\x44\x00\x00"
+		for i := 0; i < 6; i++ { data[start + 16 + i] = nop[i] }
+	}
+	return ""
+}

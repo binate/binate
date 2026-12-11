@@ -10,8 +10,12 @@
 # initial-exec (its default for a declaration, even without -fpic): bnld rewrites those loads of
 # a GOT slot into local-exec.  On aarch64 tlsuse.c is also built in the tiny code model, whose
 # initial-exec loads are literal loads, which reach a GOT slot bnld fills with the offset, as
-# every arm32 initial-exec load does.  An arm32 link must load at 0x10000, lld's and GNU ld's
-# arm32 base, and its e_flags say EABI 5, hard-float.
+# every arm32 initial-exec load does.  On x86-64 tlsuse.c is also built with -fpic (with and
+# without -fno-plt), whose general-dynamic sequences bnld rewrites into local-exec, or initial-exec
+# for the library's, and tls.c with -fpic -fvisibility=hidden, whose local-dynamic sequence it
+# rewrites into a load of the thread pointer; a static link of those defines no __tls_get_addr.
+# An arm32 link must load at 0x10000, lld's and GNU ld's arm32 base, and its e_flags say EABI 5,
+# hard-float.
 #   * static  — a freestanding program: rt.c finds the PT_TLS header through the auxiliary
 #               vector's AT_PHDR, copies the template into a block and points the thread pointer
 #               at it as the ABI places it (x86-64: the block ends at the thread pointer, whose
@@ -101,6 +105,9 @@ extern __thread int d[3];
 extern __thread int e;
 EOF
 cp "$TMP/tlsuse.c" "$TMP/tlsusetiny.c"
+cp "$TMP/tlsuse.c" "$TMP/tlsusepic.c"
+cp "$TMP/tlsuse.c" "$TMP/tlsusenoplt.c"
+cp "$TMP/tls.c" "$TMP/tlspic.c"
 cat > "$TMP/rt.c" <<'EOF'
 typedef unsigned long u64;
 void set_tp(u64 tp);
@@ -313,6 +320,9 @@ run_check() {
 cc_obj x86_64-linux-gnu tls -ftls-model=local-exec
 cc_obj x86_64-linux-gnu tlsdefs
 cc_obj x86_64-linux-gnu tlsuse
+cc_obj x86_64-linux-gnu tlsusepic -fPIC
+cc_obj x86_64-linux-gnu tlsusenoplt -fPIC -fno-plt
+cc_obj x86_64-linux-gnu tlspic -fPIC -fvisibility=hidden
 cc_obj x86_64-linux-gnu rt
 asm_obj linux-x64 start_x64 <<'EOF'
 .section text
@@ -352,9 +362,20 @@ echo "PASS: tls_static_x64 links to a static x86-64 ELF with a PT_TLS header"
 link_exe tlsie_static_x64 -target linux-x64 "$TMP/start_x64.o" "$TMP/rt-x86_64-linux-gnu.o" \
         "$TMP/tlsuse-x86_64-linux-gnu.o" "$TMP/tlsdefs-x86_64-linux-gnu.o"
 echo "PASS: tlsie_static_x64 (initial-exec) links to a static x86-64 ELF with a PT_TLS header"
+for _n in tlsusepic tlsusenoplt; do
+    link_exe ${_n}_static_x64 -target linux-x64 "$TMP/start_x64.o" "$TMP/rt-x86_64-linux-gnu.o" \
+            "$TMP/$_n-x86_64-linux-gnu.o" "$TMP/tlsdefs-x86_64-linux-gnu.o"
+    echo "PASS: ${_n}_static_x64 (general-dynamic) links to a static x86-64 ELF"
+done
+link_exe tlspic_static_x64 -target linux-x64 "$TMP/start_x64.o" "$TMP/rt-x86_64-linux-gnu.o" \
+        "$TMP/tlspic-x86_64-linux-gnu.o"
+echo "PASS: tlspic_static_x64 (local-dynamic) links to a static x86-64 ELF"
 can_run x86_64 linux/amd64 /lib64/ld-linux-x86-64.so.2
 run_check tls_static_x64 linux/amd64
 run_check tlsie_static_x64 linux/amd64
+run_check tlsusepic_static_x64 linux/amd64
+run_check tlsusenoplt_static_x64 linux/amd64
+run_check tlspic_static_x64 linux/amd64
 if SYSROOT="$(linux_libc_sysroot x86_64 "$TMP/sysroot_x64")"; then
     link_exe tls_dyn_x64 -target linux-x64 -dynamic --sysroot "$SYSROOT" "$TMP/dynstart_x64.o" \
             "$TMP/tls-x86_64-linux-gnu.o"
@@ -364,11 +385,24 @@ if SYSROOT="$(linux_libc_sysroot x86_64 "$TMP/sysroot_x64")"; then
             "$TMP/tlsuse-x86_64-linux-gnu.o" "$TMP/tlsdefs-x86_64-linux-gnu.o"
     echo "PASS: tlsie_dyn_x64 (initial-exec) links to a dynamic x86-64 ELF with a PT_TLS header"
     run_check tlsie_dyn_x64 linux/amd64
+    link_exe tlsgd_dyn_x64 -target linux-x64 -dynamic --sysroot "$SYSROOT" "$TMP/dynstart_x64.o" \
+            "$TMP/tlsusepic-x86_64-linux-gnu.o" "$TMP/tlsdefs-x86_64-linux-gnu.o"
+    echo "PASS: tlsgd_dyn_x64 (general-dynamic) links to a dynamic x86-64 ELF with a PT_TLS header"
+    run_check tlsgd_dyn_x64 linux/amd64
+    link_exe tlsld_dyn_x64 -target linux-x64 -dynamic --sysroot "$SYSROOT" "$TMP/dynstart_x64.o" \
+            "$TMP/tlspic-x86_64-linux-gnu.o"
+    echo "PASS: tlsld_dyn_x64 (local-dynamic) links to a dynamic x86-64 ELF with a PT_TLS header"
+    run_check tlsld_dyn_x64 linux/amd64
     if so_lib x86_64-linux-gnu lib_x64; then
         link_lib_exe tlslib_dyn_x64 -target linux-x64 -dynamic --sysroot "$SYSROOT" \
                 -L "$TMP/lib_x64" -ltlsdefs "$TMP/dynstart_x64.o" "$TMP/tlsuse-x86_64-linux-gnu.o"
         echo "PASS: tlslib_dyn_x64 (initial-exec of a library's variables) links (x86-64)"
         run_check tlslib_dyn_x64 linux/amd64 lib_x64
+        link_lib_exe tlsgdlib_dyn_x64 -target linux-x64 -dynamic --sysroot "$SYSROOT" \
+                -L "$TMP/lib_x64" -ltlsdefs "$TMP/dynstart_x64.o" \
+                "$TMP/tlsusepic-x86_64-linux-gnu.o"
+        echo "PASS: tlsgdlib_dyn_x64 (general-dynamic of a library's variables) links (x86-64)"
+        run_check tlsgdlib_dyn_x64 linux/amd64 lib_x64
     else
         echo "SKIP: tlslib_dyn_x64 needs ld.lld to build libtlsdefs.so"
     fi

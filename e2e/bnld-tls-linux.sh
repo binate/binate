@@ -19,7 +19,13 @@
 #               control block), then calls check().
 #   * dynamic — linked against libc.so.6; ld.so sets the thread pointer up from PT_TLS before
 #               _start calls check() and passes its result to exit.
-# Each link is checked to have a PT_TLS header, whether or not the program can run here.
+#   * library — tlsdefs.c built into a shared library, libtlsdefs.so (by clang and ld.lld), and
+#               tlsuse.c's initial-exec loads of its variables (on aarch64 the tiny build's
+#               literal loads too), which keep their loads of GOT slots ld.so fills with the
+#               offsets from the thread pointer; run with the library's directory as
+#               LD_LIBRARY_PATH.  Without ld.lld these SKIP.
+# Each link is checked to have a PT_TLS header -- one using a library's thread-local storage
+# alone to have none -- whether or not the program can run here.
 #
 # Runs need a Linux environment for each arch: native on a Linux host of that arch, else via
 # Docker (debian:stable-slim) on a Linux CI lane or with BINATE_E2E_DOCKER=1 locally; otherwise
@@ -220,6 +226,36 @@ link_exe() {
     fi
 }
 
+# link_lib_exe <name> <bnld args...>: link with bnld to $TMP/<name>, which uses a shared
+# library's thread-local storage alone and so must have no PT_TLS header.
+link_lib_exe() {
+    _name="$1"
+    shift
+    if ! "$BNLD" -o "$TMP/$_name" "$@" > "$TMP/$_name.link.log" 2>&1; then
+        echo "FAIL: bnld could not link $_name" >&2
+        cat "$TMP/$_name.link.log" >&2
+        exit 1
+    fi
+    if has_pt_tls "$TMP/$_name"; then
+        echo "FAIL: $_name has a PT_TLS header, with no thread-local storage of its own" >&2
+        exit 1
+    fi
+}
+
+# so_lib <arch-triple> <dir>: build tlsdefs.c for the triple into the shared library
+# $TMP/<dir>/libtlsdefs.so (SONAME libtlsdefs.so) with clang and ld.lld.  Returns 1 (the
+# library's runs SKIP) without ld.lld; a failed build FAILs.
+so_lib() {
+    command -v ld.lld > /dev/null 2>&1 || return 1
+    mkdir -p "$TMP/$2"
+    if ! clang -target "$1" -O1 -fPIC -shared -nostdlib -fuse-ld=lld -Wl,-soname,libtlsdefs.so \
+            -o "$TMP/$2/libtlsdefs.so" "$TMP/tlsdefs.c" > "$TMP/$2.so.log" 2>&1; then
+        echo "FAIL: clang could not build libtlsdefs.so for $1" >&2
+        cat "$TMP/$2.so.log" >&2
+        exit 1
+    fi
+}
+
 # can_run <arch> <platform> <loader>: sets RUN_KIND to native (a Linux host of uname -m arch,
 # or one with the arch's dynamic loader), docker (where Docker may be used and runs the
 # platform) or "" (the runs SKIP).
@@ -238,18 +274,28 @@ can_run() {
     fi
 }
 
-# run_check <name> <platform>: run $TMP/<name> (RUN_KIND), which must exit 42.  A Docker
-# daemon (125) or mount (127) error is the environment's, and SKIPs.
+# run_check <name> <platform> [<dir>]: run $TMP/<name> (RUN_KIND), which must exit 42, with
+# $TMP/<dir> as LD_LIBRARY_PATH when given.  A Docker daemon (125) or mount (127) error is the
+# environment's, and SKIPs.
 run_check() {
     if [ -z "$RUN_KIND" ]; then
         echo "SKIP: running $1 needs a Linux host of its arch, or BINATE_E2E_DOCKER=1 for Docker"
         return
     fi
     if [ "$RUN_KIND" = native ]; then
-        "$TMP/$1" > /dev/null
+        if [ -n "${3:-}" ]; then
+            LD_LIBRARY_PATH="$TMP/$3" "$TMP/$1" > /dev/null
+        else
+            "$TMP/$1" > /dev/null
+        fi
         _code=$?
     else
-        docker run --rm --platform "$2" -v "$TMP:/w" debian:stable-slim "/w/$1" > /dev/null
+        if [ -n "${3:-}" ]; then
+            docker run --rm --platform "$2" -e LD_LIBRARY_PATH="/w/$3" -v "$TMP:/w" \
+                    debian:stable-slim "/w/$1" > /dev/null
+        else
+            docker run --rm --platform "$2" -v "$TMP:/w" debian:stable-slim "/w/$1" > /dev/null
+        fi
         _code=$?
         case "$_code" in
             125 | 127) echo "SKIP: Docker could not run $1 (exit $_code)"; return ;;
@@ -318,6 +364,14 @@ if SYSROOT="$(linux_libc_sysroot x86_64 "$TMP/sysroot_x64")"; then
             "$TMP/tlsuse-x86_64-linux-gnu.o" "$TMP/tlsdefs-x86_64-linux-gnu.o"
     echo "PASS: tlsie_dyn_x64 (initial-exec) links to a dynamic x86-64 ELF with a PT_TLS header"
     run_check tlsie_dyn_x64 linux/amd64
+    if so_lib x86_64-linux-gnu lib_x64; then
+        link_lib_exe tlslib_dyn_x64 -target linux-x64 -dynamic --sysroot "$SYSROOT" \
+                -L "$TMP/lib_x64" -ltlsdefs "$TMP/dynstart_x64.o" "$TMP/tlsuse-x86_64-linux-gnu.o"
+        echo "PASS: tlslib_dyn_x64 (initial-exec of a library's variables) links (x86-64)"
+        run_check tlslib_dyn_x64 linux/amd64 lib_x64
+    else
+        echo "SKIP: tlslib_dyn_x64 needs ld.lld to build libtlsdefs.so"
+    fi
 else
     echo "SKIP: tls_dyn_x64 needs an x86-64 libc.so.6 to read (an x86-64 Linux host, or Docker)"
 fi
@@ -382,6 +436,19 @@ if SYSROOT="$(linux_libc_sysroot aarch64 "$TMP/sysroot_a64")"; then
             "$TMP/tlsdefs-aarch64-linux-gnu.o"
     echo "PASS: tlsietiny_dyn_a64 (initial-exec GOT slots) links to a dynamic aarch64 ELF"
     run_check tlsietiny_dyn_a64 linux/arm64
+    if so_lib aarch64-linux-gnu lib_a64; then
+        link_lib_exe tlslib_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" \
+                -L "$TMP/lib_a64" -ltlsdefs "$TMP/dynstart_a64.o" "$TMP/tlsuse-aarch64-linux-gnu.o"
+        echo "PASS: tlslib_dyn_a64 (initial-exec of a library's variables) links (aarch64)"
+        run_check tlslib_dyn_a64 linux/arm64 lib_a64
+        link_lib_exe tlslibtiny_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" \
+                -L "$TMP/lib_a64" -ltlsdefs "$TMP/dynstart_a64.o" \
+                "$TMP/tlsusetiny-aarch64-linux-gnu.o"
+        echo "PASS: tlslibtiny_dyn_a64 (literal loads of a library's slots) links to an aarch64 ELF"
+        run_check tlslibtiny_dyn_a64 linux/arm64 lib_a64
+    else
+        echo "SKIP: tlslib_dyn_a64 needs ld.lld to build libtlsdefs.so"
+    fi
 else
     echo "SKIP: tls_dyn_a64 needs an aarch64 libc.so.6 to read (an aarch64 Linux host, or Docker)"
 fi

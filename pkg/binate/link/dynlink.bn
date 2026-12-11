@@ -49,10 +49,22 @@ const (
 // in .got.plt (the program branches to the stub); an *address-taken* symbol — a data
 // global like libc `environ`, or a function pointer — needs a GOT slot + a GLOB_DAT
 // in .got (the program loads the slot).  The two are patched and relocated
-// differently, so each import is classified from the relocations that reach it.
+// differently, so each import is classified from the relocations that reach it.  A
+// library's thread-local symbol, which an initial-exec reference reaches, needs a GOT slot
+// holding its offset from the thread pointer, which the loader fills (R_X86_64_TPOFF64 /
+// R_AARCH64_TLS_TPREL64).
 const (
 	impPlt int = 0 // called: PLT stub + JUMP_SLOT
 	impGot int = 1 // address-taken/data: GOT slot + GLOB_DAT
+	impTls int = 2 // thread-local: GOT slot + TPOFF64 / TLS_TPREL64
+)
+
+// How the needed libraries define an import (importDefs): the first library defining it, as
+// the loader binds the name, decides whether it is thread-local.
+const (
+	libDefPlain int = 0 // defined, not thread-local (or the libraries are not read)
+	libDefNone int = 1  // no needed library defines it
+	libDefTls int = 2   // thread-local (STT_TLS)
 )
 
 // dynInterp is the Linux dynamic-linker path for the machine (NUL-terminated).
@@ -76,6 +88,13 @@ func dynGlobDat(machine int) int {
 	return R_AARCH64_GLOB_DAT
 }
 
+// dynTpoff returns the machine's relocation type (.rela.dyn) filling a GOT slot with a
+// thread-local symbol's offset from the thread pointer.
+func dynTpoff(machine int) int {
+	if machine == EM_X86_64 { return R_X86_64_TPOFF64 }
+	return R_AARCH64_TLS_TPREL64
+}
+
 // isPltReloc reports whether a relocation kind reaches its target through the target's PLT
 // entry: a direct call/branch (aarch64 CALL26/JUMP26, x86-64 PLT32), or x86-64's PLTOFF64
 // (the entry's offset from the GOT: the large code model's call, `movabs r11, offset
@@ -88,12 +107,14 @@ func isPltReloc(kind int) bool {
 
 // classifyImports decides, for each import name, whether the program reaches it by a
 // call (impPlt) or by a GOT-indirect load (impGot), by scanning every relocation in
-// objs whose target symbol is that import.  An import can only be satisfied two ways: a
+// objs whose target symbol is that import -- or, when the library defining it (defs, by
+// importDefs) defines it thread-local, that it is a thread-local import (impTls), whose
+// relocations Relocate checks (relocateTls).  An import can only be satisfied two ways: a
 // *call* reloc branches to a PLT stub (which jumps through the GOT to the real symbol),
 // and a *GOT-indirect* reloc loads the symbol's address from a GOT slot the loader
 // fills.  So a name reached only via the GOT is a data import; a name reached only via
 // calls (or reached by no relocation at all — harmless as an unused PLT stub) is a PLT
-// import.  Two cases are rejected loudly rather than silently mis-linked:
+// import.  These cases are rejected loudly rather than silently mis-linked:
 //   - reached *both* by a call and by the GOT: it would need a PLT stub and a GOT slot
 //     at once, which the single per-symbol definition here cannot express (rare — the
 //     real targets never collide: exit/puts are call-only, environ/stdout GOT-only).
@@ -103,20 +124,31 @@ func isPltReloc(kind int) bool {
 //     import's PLT stub (the wrong address, especially for a data symbol).  A real
 //     linker rejects a direct reference to an undefined symbol in a PIE for the same
 //     reason; the supported way to take an import's address is a GOT-indirect reference.
-//   - reached by a thread-local relocation: a library's thread-local symbol lies in its own
-//     block, which only a dynamic model reaches (a local-exec one never can: the block's
-//     offset from the thread pointer is fixed only when the library loads).
+//   - reached by a local-exec relocation when the library defines it thread-local: a
+//     library's thread-local symbol lies in its own block, whose offset from the thread
+//     pointer is fixed only when the library loads, so only an initial-exec reference (a GOT
+//     slot the loader fills) reaches it -- the one thread-local relocation bnld links to it.
+//   - reached by a thread-local relocation when no needed library defines it, as nothing
+//     defining a thread-local symbol is an error in a static link.
+// A thread-local relocation of a name the library defines plainly is Relocate's mismatch
+// error, as another relocation of a thread-local one is (relocateTls).
 // (Mach-O relocations are normalized to these ELF kinds in parse_macho — a difference pair
 // to a RELOC_DIFF kind, a direct reference here — so the same classification covers both
 // backends.)  Returns (kinds, "") or (kinds, error).
-func classifyImports(objs @[]@InputObject, names @[]@[]char) (@[]int, @[]readonly char) {
+func classifyImports(objs @[]@InputObject, names @[]@[]char,
+		defs @[]int) (@[]int, @[]readonly char) {
 	var n int = len(names)
 	var kinds @[]int = make_slice(int, n)
 	var sawCall @[]bool = make_slice(bool, n)
 	var sawGot @[]bool = make_slice(bool, n)
 	var sawOther @[]bool = make_slice(bool, n)
-	var sawTls @[]bool = make_slice(bool, n)
 	var sawTlsLe @[]bool = make_slice(bool, n)
+	// The object and kind of each name's first thread-local relocation (tlsObj -1 for none), or of
+	// one of a model bnld does not link to a library's symbol (tlsOther) if there is one.
+	var tlsObj @[]int = make_slice(int, n)
+	var tlsKind @[]int = make_slice(int, n)
+	var tlsOther @[]bool = make_slice(bool, n)
+	for i := 0; i < n; i++ { tlsObj[i] = -1 }
 	for o := 0; o < len(objs); o++ {
 		var obj @InputObject = objs[o]
 		for r := 0; r < len(obj.Relocs); r++ {
@@ -133,10 +165,15 @@ func classifyImports(objs @[]@InputObject, names @[]@[]char) (@[]int, @[]readonl
 			if isLocalSymbol(obj.Symbols[rel.SymIndex]) { continue }
 			var idx int = nameIndex(names, n, obj.Symbols[rel.SymIndex].Name)
 			if idx < 0 { continue } // not an import
-			if isTlsLeReloc(obj.Machine, rel.Kind) {
-				sawTlsLe[idx] = true
-			} else if isTlsReloc(obj.Machine, rel.Kind) {
-				sawTls[idx] = true
+			if isTlsReloc(obj.Machine, rel.Kind) {
+				var le bool = isTlsLeReloc(obj.Machine, rel.Kind)
+				var other bool = !le && !isTlsIeReloc(obj.Machine, rel.Kind)
+				if le { sawTlsLe[idx] = true }
+				if tlsObj[idx] < 0 || (other && !tlsOther[idx]) {
+					tlsObj[idx] = o
+					tlsKind[idx] = rel.Kind
+					tlsOther[idx] = other
+				}
 			} else if isPltReloc(rel.Kind) {
 				sawCall[idx] = true
 			} else if isGotIndirectReloc(obj.Machine, rel.Kind) {
@@ -147,14 +184,24 @@ func classifyImports(objs @[]@InputObject, names @[]@[]char) (@[]int, @[]readonl
 		}
 	}
 	for i := 0; i < n; i++ {
-		if sawTlsLe[i] {
-			return kinds, buf.Concat(buf.Concat("a local-exec relocation reaches ", names[i]),
-					", a shared library's thread-local symbol, whose offset from the thread pointer "
-							"is fixed only when the library loads")
+		if tlsObj[i] >= 0 && defs[i] == libDefNone {
+			return kinds, tlsRelocError("a thread-local relocation", tlsKind[i], names[i],
+					", which no needed library defines", objs[tlsObj[i]].Path)
 		}
-		if sawTls[i] {
-			return kinds, buf.Concat(names[i], " is a shared library's thread-local symbol, which bnld "
-					"does not link (it links local-exec and initial-exec references to the program's own)")
+		if defs[i] == libDefTls {
+			if sawTlsLe[i] {
+				return kinds, buf.Concat(buf.Concat("a local-exec relocation reaches ", names[i]),
+						", a shared library's thread-local symbol, whose offset from the thread pointer "
+								"is fixed only when the library loads")
+			}
+			if tlsOther[i] {
+				return kinds, tlsRelocError(
+						"a thread-local relocation bnld does not link to a shared library's symbol (only "
+								"initial-exec ones)",
+						tlsKind[i], names[i], "", objs[tlsObj[i]].Path)
+			}
+			kinds[i] = impTls
+			continue
 		}
 		if sawOther[i] {
 			return kinds, buf.Concat(
@@ -174,18 +221,41 @@ func classifyImports(objs @[]@InputObject, names @[]@[]char) (@[]int, @[]readonl
 	return kinds, ""
 }
 
-// gotImportNames returns the subset of names classified impGot — the data (GOT)
-// imports, recorded on the SymbolTable so Relocate keeps their GOT loads pointing at
-// the GOT slot rather than relaxing them to a direct address.
-func gotImportNames(names @[]@[]char, kinds @[]int) @[]@[]char {
+// importNamesOf returns the subset of names classified kind: impGot's, the data (GOT)
+// imports, are recorded on the SymbolTable so Relocate keeps their GOT loads pointing at
+// the GOT slot rather than relaxing them to a direct address; impTls's so it points an
+// initial-exec reference at the import's slot.
+func importNamesOf(names @[]@[]char, kinds @[]int, kind int) @[]@[]char {
 	var c int = 0
-	for i := 0; i < len(names); i++ { if kinds[i] == impGot { c = c + 1 } }
+	for i := 0; i < len(names); i++ { if kinds[i] == kind { c = c + 1 } }
 	var out @[]@[]char = make_slice(@[]char, c)
 	var w int = 0
 	for i := 0; i < len(names); i++ {
-		if kinds[i] == impGot { out[w] = names[i]; w = w + 1 }
+		if kinds[i] == kind { out[w] = names[i]; w = w + 1 }
 	}
 	return out
+}
+
+// importDefs returns, for each of imports, how the needed libraries (libs) define it:
+// libDefTls when the first library defining it defines it thread-local, libDefPlain when it
+// defines it otherwise, libDefNone when none does.
+func importDefs(imports @[]@[]char, libs libSymbols) @[]int {
+	// The tables borrow the libraries' names, which outlive them.
+	var defined @table.Table[*[]readonly char, bool, LinkNameHasher, LinkNameEq] = table.NewTable[
+			*[]readonly char, bool, LinkNameHasher, LinkNameEq](
+					LinkNameHasher{}, LinkNameEq{})
+	for i := 0; i < len(libs.Defs); i++ { defined.Put(libs.Defs[i], false) }
+	for i := 0; i < len(libs.TlsDefs); i++ { defined.Put(libs.TlsDefs[i], true) }
+	var defs @[]int = make_slice(int, len(imports))
+	for i := 0; i < len(imports); i++ {
+		tls, ok := defined.Get(imports[i])
+		if !ok {
+			defs[i] = libDefNone
+		} else if tls {
+			defs[i] = libDefTls
+		}
+	}
+	return defs
 }
 
 // writePltStub writes the machine's PLT stub at out[off:off+16]: a jump through the

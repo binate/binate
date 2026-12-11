@@ -14,6 +14,8 @@
 # without -fno-plt), whose general-dynamic sequences bnld rewrites into local-exec, or initial-exec
 # for the library's, and tls.c with -fpic -fvisibility=hidden, whose local-dynamic sequence it
 # rewrites into a load of the thread pointer; a static link of those defines no __tls_get_addr.
+# Both are built with -mtls-dialect=gnu2 too, whose TLS descriptor sequences bnld rewrites the
+# same ways, tls.c's reaching its variables from _TLS_MODULE_BASE_, which bnld defines.
 # An arm32 link must load at 0x10000, lld's and GNU ld's arm32 base, and its e_flags say EABI 5,
 # hard-float.
 #   * static  — a freestanding program: rt.c finds the PT_TLS header through the auxiliary
@@ -108,6 +110,8 @@ cp "$TMP/tlsuse.c" "$TMP/tlsusetiny.c"
 cp "$TMP/tlsuse.c" "$TMP/tlsusepic.c"
 cp "$TMP/tlsuse.c" "$TMP/tlsusenoplt.c"
 cp "$TMP/tls.c" "$TMP/tlspic.c"
+cp "$TMP/tlsuse.c" "$TMP/tlsusedesc.c"
+cp "$TMP/tls.c" "$TMP/tlsdesc.c"
 cat > "$TMP/rt.c" <<'EOF'
 typedef unsigned long u64;
 void set_tp(u64 tp);
@@ -323,6 +327,15 @@ cc_obj x86_64-linux-gnu tlsuse
 cc_obj x86_64-linux-gnu tlsusepic -fPIC
 cc_obj x86_64-linux-gnu tlsusenoplt -fPIC -fno-plt
 cc_obj x86_64-linux-gnu tlspic -fPIC -fvisibility=hidden
+# clang takes -mtls-dialect=gnu2 for x86-64 from clang 19; an older one SKIPs the descriptor links.
+if clang -target x86_64-linux-gnu -fPIC -mtls-dialect=gnu2 -c -o "$TMP/gnu2.o" -x c /dev/null \
+        > /dev/null 2>&1; then
+    GNU2=1
+    cc_obj x86_64-linux-gnu tlsusedesc -fPIC -mtls-dialect=gnu2
+    cc_obj x86_64-linux-gnu tlsdesc -fPIC -fvisibility=hidden -mtls-dialect=gnu2
+else
+    GNU2=0
+fi
 cc_obj x86_64-linux-gnu rt
 asm_obj linux-x64 start_x64 <<'EOF'
 .section text
@@ -370,12 +383,27 @@ done
 link_exe tlspic_static_x64 -target linux-x64 "$TMP/start_x64.o" "$TMP/rt-x86_64-linux-gnu.o" \
         "$TMP/tlspic-x86_64-linux-gnu.o"
 echo "PASS: tlspic_static_x64 (local-dynamic) links to a static x86-64 ELF"
+if [ "$GNU2" = 1 ]; then
+    link_exe tlsusedesc_static_x64 -target linux-x64 "$TMP/start_x64.o" \
+            "$TMP/rt-x86_64-linux-gnu.o" "$TMP/tlsusedesc-x86_64-linux-gnu.o" \
+            "$TMP/tlsdefs-x86_64-linux-gnu.o"
+    echo "PASS: tlsusedesc_static_x64 (TLS descriptors) links to a static x86-64 ELF"
+    link_exe tlsdesc_static_x64 -target linux-x64 "$TMP/start_x64.o" "$TMP/rt-x86_64-linux-gnu.o" \
+            "$TMP/tlsdesc-x86_64-linux-gnu.o"
+    echo "PASS: tlsdesc_static_x64 (TLS descriptors of the module base) links (x86-64)"
+else
+    echo "SKIP: tlsusedesc_static_x64 and tlsdesc_static_x64 need clang 19's -mtls-dialect=gnu2"
+fi
 can_run x86_64 linux/amd64 /lib64/ld-linux-x86-64.so.2
 run_check tls_static_x64 linux/amd64
 run_check tlsie_static_x64 linux/amd64
 run_check tlsusepic_static_x64 linux/amd64
 run_check tlsusenoplt_static_x64 linux/amd64
 run_check tlspic_static_x64 linux/amd64
+if [ "$GNU2" = 1 ]; then
+    run_check tlsusedesc_static_x64 linux/amd64
+    run_check tlsdesc_static_x64 linux/amd64
+fi
 if SYSROOT="$(linux_libc_sysroot x86_64 "$TMP/sysroot_x64")"; then
     link_exe tls_dyn_x64 -target linux-x64 -dynamic --sysroot "$SYSROOT" "$TMP/dynstart_x64.o" \
             "$TMP/tls-x86_64-linux-gnu.o"
@@ -393,6 +421,17 @@ if SYSROOT="$(linux_libc_sysroot x86_64 "$TMP/sysroot_x64")"; then
             "$TMP/tlspic-x86_64-linux-gnu.o"
     echo "PASS: tlsld_dyn_x64 (local-dynamic) links to a dynamic x86-64 ELF with a PT_TLS header"
     run_check tlsld_dyn_x64 linux/amd64
+    if [ "$GNU2" = 1 ]; then
+        link_exe tlsdescgd_dyn_x64 -target linux-x64 -dynamic --sysroot "$SYSROOT" \
+                "$TMP/dynstart_x64.o" "$TMP/tlsusedesc-x86_64-linux-gnu.o" \
+                "$TMP/tlsdefs-x86_64-linux-gnu.o"
+        echo "PASS: tlsdescgd_dyn_x64 (TLS descriptors) links to a dynamic x86-64 ELF"
+        run_check tlsdescgd_dyn_x64 linux/amd64
+        link_exe tlsdescld_dyn_x64 -target linux-x64 -dynamic --sysroot "$SYSROOT" \
+                "$TMP/dynstart_x64.o" "$TMP/tlsdesc-x86_64-linux-gnu.o"
+        echo "PASS: tlsdescld_dyn_x64 (TLS descriptors of the module base) links (x86-64)"
+        run_check tlsdescld_dyn_x64 linux/amd64
+    fi
     if so_lib x86_64-linux-gnu lib_x64; then
         link_lib_exe tlslib_dyn_x64 -target linux-x64 -dynamic --sysroot "$SYSROOT" \
                 -L "$TMP/lib_x64" -ltlsdefs "$TMP/dynstart_x64.o" "$TMP/tlsuse-x86_64-linux-gnu.o"
@@ -403,6 +442,13 @@ if SYSROOT="$(linux_libc_sysroot x86_64 "$TMP/sysroot_x64")"; then
                 "$TMP/tlsusepic-x86_64-linux-gnu.o"
         echo "PASS: tlsgdlib_dyn_x64 (general-dynamic of a library's variables) links (x86-64)"
         run_check tlsgdlib_dyn_x64 linux/amd64 lib_x64
+        if [ "$GNU2" = 1 ]; then
+            link_lib_exe tlsdesclib_dyn_x64 -target linux-x64 -dynamic --sysroot "$SYSROOT" \
+                    -L "$TMP/lib_x64" -ltlsdefs "$TMP/dynstart_x64.o" \
+                    "$TMP/tlsusedesc-x86_64-linux-gnu.o"
+            echo "PASS: tlsdesclib_dyn_x64 (TLS descriptors of a library's variables) links"
+            run_check tlsdesclib_dyn_x64 linux/amd64 lib_x64
+        fi
     else
         echo "SKIP: tlslib_dyn_x64 needs ld.lld to build libtlsdefs.so"
     fi

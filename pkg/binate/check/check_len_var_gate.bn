@@ -1,0 +1,386 @@
+package "pkg/binate/check"
+
+import "pkg/binate/ast"
+import "pkg/binate/types"
+import "pkg/std/containers/vec"
+
+// A variable's `len` chain (check_len_var_chain.bn) is read only where reading it cannot
+// re-enter a declaration being resolved (varChainBlocked): the chain is followed through
+// the head chains it goes on through -- pending aliases, named types not collected yet,
+// other variables' chains, function results resolved alone (a method's on a variable of
+// a named type too) and generic declarations -- as far as they go (varChainGate), and
+// when one of them reads a declaration being resolved, or one is reached again, or one
+// reads what the gate does not follow -- a generic function's result, another method's,
+// or another read made where it is evaluated (a stop), but for the instance a chain's
+// type is (gateFollows) --, the variable's read is the ordinary one.  A cycle closed
+// through the chain would otherwise be named by the declaration the chain re-enters,
+// where the variable's own resolution names it by whatever it reaches first (`type J =
+// [len(V)]int8`, `type K2 = J`, `var V K2`: J a recursive alias, as when V is resolved
+// in full).  The walk reads nothing ahead and resolves nothing; it asks what the
+// chain's resolution would, with the reads the by-name walk collects.
+//
+// A chain the gate clears is followed with the variables it reaches cleared too
+// (varChains.Cleared): while it is, each is asked again for its own reads alone, so a
+// long chain of variables is walked once, not once per link.  A declaration the follow
+// starts resolving in full (a `sizeof` the chain reads) that a cleared variable's chain
+// reaches past its own reads is re-entered through that chain: the cycle is real, as the
+// chain reads only what the length needs, and is named by that declaration.  A chain the
+// gate blocks blocks the variables on the way to the declaration being resolved, while
+// that declaration is (varChains.Blocked), so that their ordinary reads, each reading
+// the next, do not walk the rest of the chain again; and one that reaches a chain on its
+// way again, or reads what the gate does not follow, blocks them for good
+// (varChains.Ordinary).
+
+// The kinds of head chain the gate walks.
+const (
+	gateVar = iota // a variable's `len` chain (lenVarChainType)
+	gateAlias      // a pending alias's chain (stepHeadAlias)
+	gateNamed      // a named type's chain (stepHeadNamed)
+	gateResult     // a function's result type resolved alone (startResultAlone)
+	gateGeneric    // a generic declaration's type, its parameters standing for themselves
+)
+
+// A gateNode is a head chain the gate walks: of the kind kind, declared by d, its reads
+// looked up in scope; reads holds what resolving it reads, next the first of them not
+// asked yet, gen a declaration its chain goes on through, of the kind genKind, not walked
+// yet -- a generic declaration, or the method a variable's head calls -- and instance
+// whether its type is an instance whose resolution in its place (the stop after its type
+// arguments' reads) is not asked yet (gateInstanceType).
+type gateNode struct {
+	d        @ast.Decl
+	kind     int
+	scope    @Scope
+	reads    byNameReads
+	next     int
+	gen      @ast.Decl
+	genKind  int
+	instance bool
+}
+
+// varChainBlocked reports whether the chain the variable d's length is read through, kept
+// in vc, is not to be read here, d's read being the ordinary one: where a chain read now
+// would not be kept (headChainsKept) or inside a generic declaration's head chain, for
+// one blocked for good (vc.Ordinary), and when the chain, followed as far as it goes,
+// reads a declaration being resolved, reaches a chain on its way again or reads what the
+// gate does not follow (varChainGate) -- for a variable a chain being followed has
+// cleared, its own reads alone (varChainReadsResolving).
+func varChainBlocked(c @Checker, d @ast.Decl, vc @varChains) bool {
+	if !headChainsKept(c) || len(c.Generics.HeadChainDecls) > 0 || vc.Ordinary.has(d) {
+		return true
+	}
+	if vc.Following.count() > 0 && vc.Cleared.has(d) {
+		return varChainReadsResolving(c, d)
+	}
+	if vc.Blocked.has(d) {
+		if gateBlockerResolving(c, vc) { return true }
+		vc.Blocked = newDeclSet()
+	}
+	if vc.Following.count() == 0 { vc.Cleared = newDeclSet() }
+	return varChainGate(c, d, vc)
+}
+
+// varChainReadsResolving reports whether one of the reads of the variable d's chain
+// names a declaration being resolved (chainReadResolving), asked in d's declaration's
+// scope.
+func varChainReadsResolving(c @Checker, d @ast.Decl) bool {
+	var saved @Scope = c.Scope
+	c.Scope = gateDeclScope(c, d)
+	var r byNameReads
+	collectVarChainReads(c, d, &r)
+	var found bool = false
+	for at := 0; at < r.count() && !found; at++ {
+		found = chainReadResolving(c, r.nameAt(at), r.kindAt(at))
+	}
+	c.Scope = saved
+	return found
+}
+
+// varChainGate walks the head chains the variable d's chain goes on through, depth
+// first, with no recursion, and reports whether one of their reads names a declaration
+// being resolved (chainReadResolving) or is one the gate does not follow (gateFollows,
+// pushGateNode), or one of them reaches a chain on the way to it again -- d's included --
+// or a variable blocked for good.  A clear walk adds the variables it reached to
+// vc.Cleared; one blocked by a declaration being resolved records the variables on the way
+// to it in vc.Blocked, with what blocked them, and any other blocked walk records them in
+// vc.Ordinary.
+func varChainGate(c @Checker, d @ast.Decl, vc @varChains) bool {
+	var saved @Scope = c.Scope
+	var path @vec.Vec[@gateNode] = vec.New[@gateNode]()
+	var onPath @declSet = newDeclSet()
+	var walked @declSet = newDeclSet()
+	var vars @vec.Vec[@ast.Decl] = vec.New[@ast.Decl]()
+	var blocked bool = !pushGateNode(c, path, onPath, d, gateVar)
+	if blocked { noteGateOrdinary(vc, path) }
+	for path.Len() > 0 && !blocked {
+		var n @gateNode = path.Get(path.Len() - 1)
+		var child @ast.Decl = nil
+		var kind int = gateGeneric
+		if n.gen != nil {
+			child = n.gen
+			kind = n.genKind
+			n.gen = nil
+		} else if n.next < n.reads.count() {
+			var at int = n.next
+			var name @[]char = n.reads.nameAt(at)
+			var rk int = n.reads.kindAt(at)
+			n.next = at + 1
+			c.Scope = n.scope
+			if !gateFollows(c, n, at) {
+				blocked = true
+				noteGateOrdinary(vc, path)
+				continue
+			}
+			if chainReadResolving(c, name, rk) {
+				blocked = true
+				noteGateBlocker(vc, path, name, rk, n.scope)
+				continue
+			}
+			child, kind = gateChild(c, name, rk)
+		} else {
+			_, _ = path.Pop()
+			onPath.pop()
+			walked.push(n.d)
+			if n.kind == gateVar { vars.Push(n.d) }
+			continue
+		}
+		if child == nil || walked.has(child) { continue }
+		if onPath.has(child) || vc.Ordinary.has(child) || !pushGateNode(c, path, onPath, child, kind) {
+			blocked = true
+			noteGateOrdinary(vc, path)
+		}
+	}
+	c.Scope = saved
+	if blocked { return true }
+	for i := 0; i < vars.Len(); i++ {
+		vc.Cleared.push(vars.Get(i))
+	}
+	return false
+}
+
+// pushGateNode starts the gate's walk of the head chain of the kind kind declared by d:
+// what resolving it reads, collected in its declaration's scope, and the generic
+// declaration its type goes on through, if any (gateGenericOf) -- and reports whether
+// the gate follows it: not a variable typed by a call whose result the walk does not
+// read ahead (a method's, walkLenHead), which its chain resolves in its place, unless
+// the gate walks the method it calls (gateMethodHead).
+func pushGateNode(c @Checker, path @vec.Vec[@gateNode], onPath @declSet, d @ast.Decl,
+		kind int) bool {
+	var n @gateNode = make(gateNode)
+	n.d = d
+	n.kind = kind
+	n.scope = gateDeclScope(c, d)
+	if kind == gateAlias || kind == gateNamed { n.scope = aliasDeclScope(c, d) }
+	if kind == gateGeneric {
+		var gs @Scope = lookupGenericDeclScope(c, d)
+		if gs != nil { n.scope = gs }
+	}
+	n.reads.heads = true
+	c.Scope = n.scope
+	var te @ast.TypeExpr = nil
+	var follows bool = true
+	if kind == gateVar {
+		collectVarChainReads(c, d, &n.reads)
+		te = varChainTypeExpr(d)
+	} else if kind == gateResult {
+		te = d.Results[0]
+		collectLenChainReads(c, te, &n.reads)
+	} else {
+		te = d.TypeRef
+		collectLenChainReads(c, te, &n.reads)
+	}
+	n.gen = gateGenericOf(c, te)
+	n.genKind = gateGeneric
+	n.instance = gateInstanceType(te, n.gen)
+	if kind == gateVar && d.TypeRef == nil && d.Value != nil && d.Value.Kind == ast.EXPR_CALL &&
+			!walkLenHead(c, d.Value) {
+		n.gen, follows = gateMethodHead(c, d, &n.reads)
+		n.genKind = gateResult
+	}
+	path.Push(n)
+	onPath.push(d)
+	return follows
+}
+
+// gateMethodHead returns the method whose result the variable d's chain resolves in its
+// place, d typed by a call of a method on a variable of the batch (`w.m()`) -- of w's
+// declared type, a named type of the batch, not generic, through a pointer, by the
+// method's name, its result not resolved yet (calleeResult) -- and whether the gate
+// follows it, appending to r the read of w, resolved in full first: not one of a `.bni`,
+// nor on a variable of another type (an interface, a type another package declares ...),
+// nor a method promoted or not declared, nor one being defined or resolved alone.
+func gateMethodHead(c @Checker, d @ast.Decl, r *byNameReads) (@ast.Decl, bool) {
+	var none @ast.Decl
+	var b @DeclBatch = c.Batch
+	var e @ast.Expr = d.Value.X
+	if b == nil || inBniBuild(c) || e == nil || e.Kind != ast.EXPR_SELECTOR || e.X == nil ||
+			e.X.Kind != ast.EXPR_IDENT {
+		return none, false
+	}
+	var w @ast.Decl = batchVarDecl(b, e.X.Name)
+	if w == nil || w.TypeRef == nil { return none, false }
+	r.add(w.Name, readValue)
+	var te @ast.TypeExpr = parenConstStripped(w.TypeRef)
+	if te != nil && (te.Kind == ast.TEXPR_POINTER || te.Kind == ast.TEXPR_MANAGED) {
+		te = parenConstStripped(te.Base)
+	}
+	if te == nil || te.Kind != ast.TEXPR_NAMED || len(te.Pkg) > 0 || len(te.TypeArgs) > 0 {
+		return none, false
+	}
+	var td @ast.Decl = batchTypeDeclNamed(c, te.Name)
+	if td == nil || td.Kind != ast.DECL_TYPE || td.IsForward { return none, false }
+	i, found := b.MethodsByRecvName.Get(newMethodKey(te.Name, e.Name))
+	if !found { return none, false }
+	var md @ast.Decl = b.Methods.Get(i)
+	if b.MethodsDefined.has(md) || b.MethodsCollected.has(md) || len(md.Results) != 1 ||
+			resultKept(c, md, true) != nil {
+		return none, true
+	}
+	return md, !b.MethodsDefining.has(md) && !resolvingAlone(c, md)
+}
+
+// gateFollows reports whether the gate follows the read at of the node n: a stop only
+// as the instance n's type is, once (n.instance); a method's read only as the head of a
+// call of a function another package declares (`p.F()`, read through the package's
+// name); any other read.
+func gateFollows(c @Checker, n @gateNode, at int) bool {
+	var kind int = n.reads.kindAt(at)
+	if len(n.reads.nameAt(at)) == 0 {
+		var covered bool = n.instance
+		n.instance = false
+		return covered
+	}
+	if kind == readMethodHead { return false }
+	if !isMethodRead(kind) { return true }
+	var sym @Symbol = c.Scope.Lookup(n.reads.ownerAt(at))
+	return kind == readMethodOfValue && sym != nil && sym.Kind == types.SYM_PKG
+}
+
+// gateInstanceType reports whether the type expression te, a head chain's type, is,
+// through parentheses and `readonly`, a generic type's instance whose resolution in its
+// place reads nothing the gate does not walk: of the package's generic gen, which the
+// gate walks (gateGenericOf), or of another package's, which reads nothing of this one
+// but the type arguments, read before it.
+func gateInstanceType(te @ast.TypeExpr, gen @ast.Decl) bool {
+	te = parenConstStripped(te)
+	if gen != nil { return true }
+	if te != nil && te.Kind == ast.TEXPR_INSTANTIATE { te = te.Base }
+	return te != nil && te.Kind == ast.TEXPR_NAMED && len(te.Pkg) > 0
+}
+
+// gateChild returns the head chain the read of name, of the kind kind, goes on through,
+// and its kind, for the gate to walk: a pending alias's or a named type's chain not kept,
+// a variable's chain not kept nor its cycle reported (lenVarDecl), and a function's result
+// type resolved alone not kept (gateResultDecl); or nil, for a read the chain resolves no
+// further than its own declaration's resolution (a constant, a type in full ...), which
+// varChainGate asks about alone.
+func gateChild(c @Checker, name *[]readonly char, kind int) (@ast.Decl, int) {
+	var reg @PendingAliases = c.PendingAliases
+	if kind == readHeadAlias {
+		var i int = lenChainAliasNamed(c, name)
+		if i >= 0 && reg.HeadChains[i] == nil { return reg.Decls[i], gateAlias }
+	} else if kind == readHeadNamed {
+		var j int = lenChainNamedNamed(c, name)
+		if j >= 0 && reg.Named.Chains[j] == nil { return reg.Named.Decls[j], gateNamed }
+	} else if kind == readHeadVar {
+		vd, vc := lenVarDecl(c, name)
+		if vd != nil && !lenVarCycled(c, vd, vc) && !vc.Chains.Has(vd) { return vd, gateVar }
+	} else if kind == readResult {
+		var fd @ast.Decl = gateResultDecl(c, name)
+		if fd != nil { return fd, gateResult }
+	}
+	return nil, gateVar
+}
+
+// boundVarTypeBeingBuilt reports whether name is a variable bound already whose type, its
+// wrappers peeled, is a named type being built (typeBeingBuilt): as a `len` operand, its
+// length is read from that type, whose declaration is being resolved (valueTypeNotBuilt).
+func boundVarTypeBeingBuilt(c @Checker, name *[]readonly char) bool {
+	var sym @Symbol = c.Scope.Lookup(name)
+	return sym != nil && sym.Kind == types.SYM_VAR && typeBeingBuilt(c, types.StripWrappers(sym.Type))
+}
+
+// gateResultDecl returns the function name whose result type a `len` operand's head reads
+// alone (readResult), not kept: of the batch (startResultAlone) or of a `.bni` being
+// resolved; or nil.
+func gateResultDecl(c @Checker, name *[]readonly char) @ast.Decl {
+	var fd @ast.Decl = nil
+	if inBniBuild(c) {
+		fd = bniFuncDeclNamed(c, name)
+		if fd != nil && c.BniBuild.ChainResults.Has(fd) { return nil }
+	} else if c.Batch != nil {
+		fd = batchFuncDecl(c.Batch, name)
+		if fd != nil && resultKept(c, fd, true) != nil { return nil }
+	}
+	if fd == nil || len(fd.TypeParams) > 0 || len(fd.Results) != 1 { return nil }
+	return fd
+}
+
+// gateGenericOf returns the generic declaration of the package being resolved that the
+// type expression te, a head chain's type, is an instance of -- through parentheses and
+// `readonly`, named plainly -- or nil: its type, resolved for the instance, is on the
+// chain, along its own chain or in full.
+func gateGenericOf(c @Checker, te @ast.TypeExpr) @ast.Decl {
+	for te != nil && (te.Kind == ast.TEXPR_PAREN || te.Kind == ast.TEXPR_CONST) {
+		te = te.Base
+	}
+	if te == nil || te.Kind != ast.TEXPR_INSTANTIATE || te.Base == nil ||
+			te.Base.Kind != ast.TEXPR_NAMED || len(te.Base.Pkg) > 0 {
+		return nil
+	}
+	g, isIface := lookupGenericHead(c, "", te.Base.Name)
+	if g == nil || isIface || g.TypeRef == nil { return nil }
+	return g
+}
+
+// varChainTypeExpr returns the type expression the variable d's chain starts at: its
+// declared type, or its initializer's head's -- a composite literal's or a conversion's
+// -- or nil.
+func varChainTypeExpr(d @ast.Decl) @ast.TypeExpr {
+	if d.TypeRef != nil { return d.TypeRef }
+	var e @ast.Expr = d.Value
+	if e != nil && (e.Kind == ast.EXPR_COMPOSITE || e.Kind == ast.EXPR_BUILTIN) { return e.TypeRef }
+	return nil
+}
+
+// gateDeclScope returns the scope the declaration d of the package being resolved is
+// resolved in: a `.bni`'s, or the batch's package scope, or with per-file import scopes
+// d's file's.
+func gateDeclScope(c @Checker, d @ast.Decl) @Scope {
+	if inBniBuild(c) { return c.BniBuild.TempScope }
+	if fileScopedActive(c) { return scopeForFile(c, d.Pos.File) }
+	if c.PackageScope != nil { return c.PackageScope }
+	return c.Scope
+}
+
+// noteGateOrdinary records in vc that the variables on the gate's path are blocked for
+// good.
+func noteGateOrdinary(vc @varChains, path @vec.Vec[@gateNode]) {
+	for i := 0; i < path.Len(); i++ {
+		var n @gateNode = path.Get(i)
+		if n.kind == gateVar && !vc.Ordinary.has(n.d) { vc.Ordinary.push(n.d) }
+	}
+}
+
+// noteGateBlocker records in vc that the variables on the gate's path are blocked by the
+// read of name, of the kind kind, in scope, naming a declaration being resolved.
+func noteGateBlocker(vc @varChains, path @vec.Vec[@gateNode], name @[]char, kind int,
+		scope @Scope) {
+	vc.Blocked = newDeclSet()
+	for i := 0; i < path.Len(); i++ {
+		var n @gateNode = path.Get(i)
+		if n.kind == gateVar { vc.Blocked.push(n.d) }
+	}
+	vc.BlockerName = name
+	vc.BlockerKind = kind
+	vc.BlockerScope = scope
+}
+
+// gateBlockerResolving reports whether the read that blocked the variables in vc.Blocked
+// still names a declaration being resolved.
+func gateBlockerResolving(c @Checker, vc @varChains) bool {
+	var saved @Scope = c.Scope
+	c.Scope = vc.BlockerScope
+	var r bool = chainReadResolving(c, vc.BlockerName, vc.BlockerKind)
+	c.Scope = saved
+	return r
+}

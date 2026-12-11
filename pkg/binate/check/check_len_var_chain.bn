@@ -1,0 +1,420 @@
+package "pkg/binate/check"
+
+import "pkg/binate/ast"
+import "pkg/binate/types"
+import "pkg/std/containers/table"
+
+// A variable named as a `len` operand (`len(V)`) where the batch's or a `.bni`'s
+// declarations are resolved is typed along the chain its length is read through, as a
+// head is (spec decl.var.type-acyclic): its declared type, or the type its initializer
+// spells at its head, resolved along that chain alone (lenChainType, initHeadType) --
+// not in full, which may read what is being resolved: the type whose array length the
+// `len` is (`type J = [len(V)]int8` with `var V [3]J`), or the constant it is part of
+// (`type T2 = [K]uint8`, `type A [3]T2`, `var V A`, `const K = 16 + len(V)`).  The
+// variable's full type is resolved in its own turn -- and while it is, a `len` of it
+// still reads its chain alone -- unless the chain, followed as far as it goes, reads a
+// declaration being resolved or reaches itself again, or an instance is built
+// (varChainBlocked, check_len_var_gate.bn): the read is then the ordinary one, and a
+// cycle through it is named as the variable's own resolution names it.  A variable typed
+// by a function literal has no chain: its type has no length.  Its chain is resolved as
+// its own definition on demand is (enterVarChain): marked as being typed, in a
+// declaration resolution and a demand frame, so that a read of the variable inside its
+// chain is an ordinary one -- a placeholder, its type cycle, or a wait for it inside a
+// build its chain started (batchVarOnDemand, bniVarOnDemand).  It is resolved on the
+// by-name walk (stepHeadVar), which reads the chain ahead (readHeadVar), so a chain of
+// variables and types whose lengths each read the next is resolved with no recursion.
+
+// A varChains holds the types of the variables of the batch -- or of a `.bni`, with
+// InBni -- resolved along a `len` operand's chain and kept (Chains), the variables whose
+// chain is being resolved (Following), and the gate's answers (check_len_var_gate.bn):
+// the variables whose chains a chain being followed has cleared (Cleared), the ones
+// blocked by the read of BlockerName, of the kind BlockerKind, looked up in BlockerScope,
+// while that names a declaration being resolved (Blocked), and the ones blocked for good
+// (Ordinary): their chains reach a chain on their way again, or a head the gate does not
+// follow.  LastDecl and LastType are the
+// variable whose chain was resolved last on the by-name walk, and what it gave
+// (finishHeadVar).
+type varChains struct {
+	Chains       @table.Table[@ast.Decl, @types.Type, instanceDeclHasher, instanceDeclEq]
+	Following    @declSet
+	InBni        bool
+	Cleared      @declSet
+	Blocked      @declSet
+	Ordinary     @declSet
+	BlockerName  @[]char
+	BlockerKind  int
+	BlockerScope @Scope
+	LastDecl     @ast.Decl
+	LastType     @types.Type
+}
+
+// newVarChains returns an empty varChains, a `.bni`'s with inBni.
+func newVarChains(inBni bool) @varChains {
+	var v @varChains = make(varChains)
+	v.Chains = table.NewTable[@ast.Decl, @types.Type, instanceDeclHasher, instanceDeclEq](
+			instanceDeclHasher{}, instanceDeclEq{})
+	v.Following = newDeclSet()
+	v.InBni = inBni
+	v.Cleared = newDeclSet()
+	v.Blocked = newDeclSet()
+	v.Ordinary = newDeclSet()
+	return v
+}
+
+// A varChainFrame is a variable's `len` chain being resolved (enterVarChain): the
+// variable (d), the chains it is kept in (vc), its declaration's context entered (saved,
+// bniSaved), what its name was bound to before -- in the batch, in the scope it is
+// defined in (ds, prev) and whether it was defined on demand (defined); in a `.bni`, in
+// the package scope and the build's (bind) -- and whether a demand frame was entered
+// (framed).
+type varChainFrame struct {
+	d        @ast.Decl
+	vc       @varChains
+	saved    declContext
+	bniSaved bniDeclContext
+	ds       @Scope
+	prev     @Symbol
+	defined  bool
+	bind     bniBinding
+	framed   bool
+}
+
+// lenVarNamed reports whether e, a `len` operand, is a name of a variable of the batch,
+// in its package, or of a `.bni` being resolved, not typed by a function literal
+// (varTypedByFuncLit) -- by the declarations alone, for the scans of what a declaration
+// reads.
+func lenVarNamed(c @Checker, e @ast.Expr) bool {
+	if c == nil || e.Kind != ast.EXPR_IDENT { return false }
+	var b @DeclBatch = c.Batch
+	if b != nil && types.CharEq(c.curPkgPath, b.Pkg) {
+		var d @ast.Decl = batchVarDecl(b, e.Name)
+		if d != nil { return !varTypedByFuncLit(d) }
+	}
+	return c.BniBuild != nil && bniVarDeclNamed(c, e.Name) != nil
+}
+
+// varTypedByFuncLit reports whether the variable d has no declared type and a function
+// literal for its initializer: its type is a function's, which has no length, and the
+// literal's signature, resolved in full, may name the variable (`var f = func(a
+// [len(f)]int) {}`), a cycle its ordinary read names.
+func varTypedByFuncLit(d @ast.Decl) bool {
+	return d.TypeRef == nil && d.Value != nil && d.Value.Kind == ast.EXPR_FUNC_LIT
+}
+
+// lenVarDecl returns the declaration of the variable name, named as a `len` operand, and
+// the chains it is kept in: of the batch, in its package, while its variables are open,
+// or of a `.bni` being resolved -- one not bound yet, nor typed by a function literal
+// (varTypedByFuncLit); or nil.
+func lenVarDecl(c @Checker, name *[]readonly char) (@ast.Decl, @varChains) {
+	var sym @Symbol = c.Scope.Lookup(name)
+	if sym != nil && !isUniverseSymbol(c, sym) {
+		return nil, nil
+	}
+	var b @DeclBatch = c.Batch
+	if b != nil && b.VarsOpen && types.CharEq(c.curPkgPath, b.Pkg) {
+		var d @ast.Decl = batchVarDecl(b, name)
+		if d != nil && varTypedByFuncLit(d) { return nil, nil }
+		if d != nil { return d, b.LenHeads.VarChains }
+	}
+	var bb @BniBuild = c.BniBuild
+	if bb != nil && scopeReaches(c.Scope, bb.TempScope) {
+		var d @ast.Decl = bniVarDeclNamed(c, name)
+		if d != nil { return d, bb.VarChains }
+	}
+	return nil, nil
+}
+
+// lenVarCycled reports whether the type cycle of the variable d, kept in vc, is reported.
+func lenVarCycled(c @Checker, d @ast.Decl, vc @varChains) bool {
+	if vc.InBni { return c.BniBuild.VarsCycled.has(d.Name) }
+	return c.Batch.VarsCycled.has(d)
+}
+
+// lenVarHead returns the type of the variable name, named as a `len` operand, along the
+// chain its length is read through (lenVarDecl), resolved on the by-name walk
+// (stepHeadVar), so that a chain of variables each read through the next is resolved
+// with no recursion; or nil, the name to be read as any other is: one bound (a variable
+// defined, a local ...), one of neither the batch nor a `.bni` being resolved, one whose
+// chain is being resolved (Following) -- a read of it inside its chain --, one whose
+// chain is not to be read here (varChainBlocked), one with no declared type nor head,
+// and one whose chain reaches no array or reads a placeholder.  One whose type cycle is
+// reported has the error type.  A chain of the error type whose error is reported is the
+// operand's type, nothing more reported, as lenQueuedHead takes a head's.
+func lenVarHead(c @Checker, name *[]readonly char) @types.Type {
+	d, vc := lenVarDecl(c, name)
+	if d == nil {
+		return nil
+	}
+	if lenVarCycled(c, d, vc) {
+		return types.TypError()
+	}
+	if vc.Following.has(d) {
+		return nil
+	}
+	t, found := vc.Chains.Get(d)
+	if found {
+		return t
+	}
+	if varChainBlocked(c, d, vc) {
+		return nil
+	}
+	var none @ast.Decl
+	vc.LastDecl = none
+	_ = byNamePushHere(c, byNameHeadVar, d.Name)
+	byNameRun(c)
+	if vc.LastDecl == nil || !same(vc.LastDecl, d) { return nil }
+	return vc.LastType
+}
+
+// enterVarChain starts the resolution of the variable d's chain, kept in vc, framed as
+// its definition on demand is (startVarOnDemand, startBatchVar; stepBniVar): in its
+// declaration's context, a declaration resolution and a demand frame, marked as being
+// typed -- as being resolved (VarsResolving) for one with a declared type, its head typed
+// (VarsHeadTyping) for one without; in a `.bni`, as being defined (VarsDefining) -- and
+// as followed (Following).
+func enterVarChain(c @Checker, d @ast.Decl, vc @varChains) varChainFrame {
+	var f varChainFrame
+	f.d = d
+	f.vc = vc
+	vc.Following.push(d)
+	if vc.InBni {
+		var bb @BniBuild = c.BniBuild
+		f.bniSaved = enterBniDecl(c, d)
+		f.bind = saveBniBinding(bb.Scope, bb.TempScope, d.Name)
+		bb.VarsDefining.push(d.Name)
+		enterBniDeclResolution(c, d.Name)
+	} else {
+		var b @DeclBatch = c.Batch
+		f.saved = enterPackageDecl(c, d)
+		f.ds = declScope(c)
+		f.prev = f.ds.LookupLocal(d.Name)
+		f.defined = b.VarsDefined.has(d)
+		enterDeclResolution(c, d)
+		if d.TypeRef != nil {
+			b.VarsResolving.push(d)
+		} else {
+			b.VarsHeadTyping.push(d)
+		}
+	}
+	f.framed = enterDemandFrame(c)
+	return f
+}
+
+// finishVarChain ends the resolution enterVarChain started (f), t the variable's type
+// along its chain, resolved since m, and returns what lenVarHead returns: the error type
+// when the chain read a layout not built yet, inside an instance's build -- the read that
+// asked for it, in the build that waits too, is dropped (layoutFrameBlocked) --, else
+// what keepVarChain gives.  The variable's name is bound again as it was: a read of it
+// inside its chain binds a placeholder or the error type.  The layout waits are flushed
+// once the chain is kept, when a read has waited for the variable.
+func finishVarChain(c @Checker, f varChainFrame, t @types.Type, m placeholderMark) @types.Type {
+	var d @ast.Decl = f.d
+	var waited bool = false
+	f.vc.Following.pop()
+	if f.vc.InBni {
+		var bb @BniBuild = c.BniBuild
+		bb.VarsDefining.pop()
+		waited = leaveBniDeclResolution(c)
+	} else {
+		var b @DeclBatch = c.Batch
+		if d.TypeRef != nil {
+			b.VarsResolving.pop()
+		} else {
+			b.VarsHeadTyping.pop()
+		}
+		waited = leaveDeclResolution(c)
+	}
+	var blocked bool = leaveDemandFrame(c, f.framed)
+	if f.vc.InBni {
+		var bb @BniBuild = c.BniBuild
+		restoreBniSymbol(bb.Scope, d.Name, f.bind.pkgSym, f.bind.pkgType)
+		restoreBniSymbol(bb.TempScope, d.Name, f.bind.tempSym, f.bind.tempType)
+		leaveBniDecl(c, f.bniSaved)
+	} else {
+		restoreBinding(f.ds, d.Name, f.prev)
+		if !f.defined { c.Batch.VarsDefined.removeAll(d) }
+		leavePackageDecl(c, f.saved)
+	}
+	if blocked {
+		if d.TypeRef != nil { ast.ClearTypeExprAnnotations(d.TypeRef) }
+		return types.TypError()
+	}
+	var r @types.Type = keepVarChain(c, d, f.vc, t, m)
+	if waited { flushLayoutWaits(c) }
+	return r
+}
+
+// lenVarChainType resolves the variable d's type along a `len` operand's chain, in the
+// context enterVarChain enters: its declared type (lenChainType), or else the type its
+// initializer spells at its head (initHeadType); nil for one with neither.
+func lenVarChainType(c @Checker, d @ast.Decl) @types.Type {
+	if d.TypeRef != nil {
+		return lenChainType(c, d.TypeRef)
+	}
+	return initHeadType(c, d.Value, true)
+}
+
+// keepVarChain returns what lenVarHead returns for the chain t of the variable d,
+// resolved since m, and keeps it (vc.Chains) as finishHeadAlias keeps an alias's chain --
+// one of the error type, its error reported, too, so that each variable of a chain that
+// ends in an error is resolved once --: not one that waits for a layout not built yet,
+// whose annotations are cleared, nor one
+// that read a placeholder, nor one made while an instance is built or for an instance's
+// identity.
+func keepVarChain(c @Checker, d @ast.Decl, vc @varChains, t @types.Type,
+		m placeholderMark) @types.Type {
+	var waits bool = resolutionWaits(c)
+	if waits && d.TypeRef != nil {
+		ast.ClearTypeExprAnnotations(d.TypeRef)
+	}
+	if t != nil && isErrType(t) && (checksSince(c, m.checks) || !placeholderSince(c, m)) {
+		if !waits && headChainsKept(c) { vc.Chains.Put(d, t) }
+		return t
+	}
+	if t == nil || isErrType(t) || placeholderSince(c, m) || !lenChainReachesArray(t) {
+		return nil
+	}
+	if !waits && headChainsKept(c) {
+		vc.Chains.Put(d, t)
+	}
+	return t
+}
+
+// pushHeadVarFrom starts, from the running call k, the call that resolves the chain of
+// the variable name, named as a `len` operand (readHeadVar), ahead (stepHeadVar), and
+// reports what follows, as pushHeadAliasFrom does: one whose chain is kept or whose
+// cycle is reported needs nothing, and one whose chain is being resolved is left to the
+// read that names it, so it and the reads after it stay in place.  One lenVarDecl does
+// not give, or whose chain is not read here -- one resolved now would not be kept
+// (headChainsKept), or the gate blocks it (varChainBlocked) -- is read as any other
+// variable is (byNameReadOrdinary): resolved in full ahead, so that a chain of them is
+// resolved with no recursion, as when no `len` names them.  The call starts at once
+// (startHeadVar), the gate's answer still holding.
+func pushHeadVarFrom(c @Checker, k @byNameCall, name @[]char) int {
+	d, vc := lenVarDecl(c, name)
+	if d == nil || !headChainsKept(c) { return byNameReadOrdinary }
+	if lenVarCycled(c, d, vc) || vc.Chains.Has(d) { return byNameReadNext }
+	if vc.Following.has(d) { return byNameReadStop }
+	if varChainBlocked(c, d, vc) { return byNameReadOrdinary }
+	_ = byNameCallFrom(k, byNameHeadVar, name)
+	return byNameReadPushed
+}
+
+// headVarKept reports whether the chain of the variable name, named as a `len` operand,
+// is kept (lenVarDecl, varChains.Chains).
+func headVarKept(c @Checker, name *[]readonly char) bool {
+	d, vc := lenVarDecl(c, name)
+	return d != nil && vc.Chains.Has(d)
+}
+
+// stepHeadVar runs the call k for the chain of a variable named as a `len` operand
+// (pushHeadVarFrom), to its next call or its end.
+func stepHeadVar(c @Checker, k @byNameCall) {
+	if k.pc == byNameStart {
+		if !startHeadVar(c, k) {
+			byNameReturn(k)
+			return
+		}
+		k.pc = byNameLoopReads
+	}
+	if inBniBuild(c) {
+		if stepBniReadsAhead(c, k) { return }
+	} else if stepReadsAhead(c, k) {
+		return
+	}
+	finishHeadVar(c, k)
+	byNameReturn(k)
+}
+
+// startHeadVar starts the chain call k, and reports whether it does: for a variable
+// lenVarDecl gives, its cycle not reported, its chain not being resolved nor kept, where
+// a chain resolved now is kept (headChainsKept) -- the gate asked where the call was made
+// (pushHeadVarFrom, lenVarHead).  Its chain's resolution starts (enterVarChain), and what
+// its chain reads -- its declared type's chain, or its initializer's head's -- is found
+// (k.reads).
+func startHeadVar(c @Checker, k @byNameCall) bool {
+	d, vc := lenVarDecl(c, k.name)
+	if d == nil || !headChainsKept(c) || lenVarCycled(c, d, vc) || vc.Following.has(d) ||
+			vc.Chains.Has(d) {
+		return false
+	}
+	k.d = d
+	k.varChain = enterVarChain(c, d, vc)
+	collectVarChainReads(c, d, &k.reads)
+	return true
+}
+
+// collectVarChainReads appends to r what resolving the variable d along a `len` operand's
+// chain reads (lenVarChainType): its declared type's chain, or its initializer's head's.
+func collectVarChainReads(c @Checker, d @ast.Decl, r *byNameReads) {
+	if d.TypeRef != nil {
+		collectLenChainReads(c, d.TypeRef, r)
+	} else if walkLenHead(c, d.Value) {
+		collectLenHeadReads(c, d.Value, r)
+	}
+}
+
+// finishHeadVar resolves the chain of the variable of the call k, what it reads resolved
+// (lenVarChainType), and ends its resolution (finishVarChain), keeping it, and what that
+// gives as the last one resolved (LastDecl, LastType) for lenVarHead.
+func finishHeadVar(c @Checker, k @byNameCall) {
+	var m placeholderMark = markPlaceholders(c)
+	var t @types.Type = lenVarChainType(c, k.d)
+	var vc @varChains = k.varChain.vc
+	var r @types.Type = finishVarChain(c, k.varChain, t, m)
+	vc.LastDecl = k.d
+	vc.LastType = r
+}
+
+// chainReadResolving reports whether the read of name, of the kind kind, reads a
+// declaration being resolved: a pending alias resolving, or whose chain is followed; a
+// named type whose chain is followed; a variable whose chain is followed, or one bound
+// already whose type is being built (boundVarTypeBeingBuilt); a constant resolving; and,
+// of the batch, a type being collected or walked, a variable being
+// typed or checked and a function being defined or whose result is resolved alone -- of
+// a `.bni` being resolved, a type, variable or function being defined
+// (bniDeclReadResolving).  A stop and a method's read read none.
+func chainReadResolving(c @Checker, name @[]char, kind int) bool {
+	if len(name) == 0 || isMethodRead(kind) || kind == readMethodHead { return false }
+	var i int = pendingAliasIdx(c, name)
+	if i >= 0 && c.PendingAliases.States[i] == ALIAS_RESOLVING { return true }
+	if kind == readHeadAlias {
+		var j int = lenChainAliasNamed(c, name)
+		if j >= 0 && c.PendingAliases.Following[j] { return true }
+	}
+	if kind == readHeadNamed {
+		var j int = lenChainNamedNamed(c, name)
+		if j >= 0 && c.PendingAliases.Named.Following[j] { return true }
+	}
+	if kind == readHeadVar {
+		vd, vc := lenVarDecl(c, name)
+		if vd != nil && vc.Following.has(vd) { return true }
+		if vd == nil && boundVarTypeBeingBuilt(c, name) { return true }
+	}
+	if c.ConstResolving.has(name) { return true }
+	if inBniBuild(c) { return bniDeclReadResolving(c, name) }
+	var b @DeclBatch = c.Batch
+	if b == nil { return false }
+	var td @ast.Decl = batchTypeDeclNamed(c, name)
+	if td != nil && (b.TypesCollecting.has(td) || b.TypesWalking.has(td)) { return true }
+	var vd @ast.Decl = batchVarDecl(b, name)
+	if vd != nil &&
+			(b.VarsResolving.has(vd) || b.VarsHeadTyping.has(vd) || b.VarsChecking.has(vd) ||
+					varBeingTyped(b, vd)) {
+		return true
+	}
+	var fd @ast.Decl = batchFuncDecl(b, name)
+	return fd != nil && (b.FuncsDefining.has(fd) || resolvingAlone(c, fd))
+}
+
+// bniDeclReadResolving is chainReadResolving's answer in a `.bni`'s build for name: a
+// type being resolved, a variable or function being defined, or a function whose result
+// is resolved alone.
+func bniDeclReadResolving(c @Checker, name @[]char) bool {
+	var bb @BniBuild = c.BniBuild
+	var td @ast.Decl = bniTypeDeclNamed(c, name)
+	if td != nil && bb.TypesResolving.has(td) { return true }
+	if bb.VarsDefining.has(name) || bb.FuncsDefining.has(name) { return true }
+	var fd @ast.Decl = bniFuncDeclNamed(c, name)
+	return fd != nil && bb.ResultsAlone.has(fd)
+}

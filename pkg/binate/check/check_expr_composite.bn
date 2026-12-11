@@ -3,6 +3,7 @@ package "pkg/binate/check"
 import "pkg/binate/types"
 
 import "pkg/binate/ast"
+import "pkg/binate/buf"
 import "pkg/binate/constval"
 import "pkg/std/cmp"
 import "pkg/std/containers/table"
@@ -123,19 +124,18 @@ func checkCompositeLit(c @Checker, e @ast.Expr) @types.Type {
 	return typ
 }
 
-// checkSliceLit validates managed-slice literal elements against
-// the slice's element type. (Raw slice literals are not supported
-// — the parser doesn't even produce them today; if it ever does,
-// the rule per the plan is: rejected unless elements are const.)
+// checkSliceLit validates a slice literal's elements -- a managed-slice's, or a
+// raw-slice's with const elements -- against the slice's element type.  Its keys are
+// indices, as an array literal's (expr.composite.slice.indexed), and its length is the
+// highest index plus one, so an index is bounded only by the target's int.  Its
+// backing, an array of that many elements, is held to the target's limit as `[n]T`
+// would be (type.layout.max-size): a raw literal's is a static or stack object, and a
+// managed one's could never be allocated.
 func checkSliceLit(c @Checker, e @ast.Expr, st @types.Type) {
 	var elemTyp @types.Type = st.Elem
 	if elemTyp == nil { return }
-	for i := 0; i < len(e.Elems); i++ {
-		var vt @types.Type = checkExprWithFVHint(c, e.Elems[i].Value, elemTyp)
-		if !assignableOrBorrowsIface(c, e.Elems[i].Value, vt, elemTyp) {
-			errCannotAssign(c, e.Elems[i].Value.Pos, vt, elemTyp)
-		}
-	}
+	var n int64 = checkIndexedElems(c, e, elemTyp, true, targetIntMax(), "slice")
+	if n > 0 { _ = requireFitting(c, types.MakeArrayType(elemTyp, n), e.Pos) }
 }
 
 // checkStructLit validates struct literal elements against the struct's field types.
@@ -236,13 +236,11 @@ func inferArrayLitLen(c @Checker, e @ast.Expr) (int64, bool) {
 
 // checkArrayLit validates array literal elements against the array's element type.
 func checkArrayLit(c @Checker, e @ast.Expr, at @types.Type) {
-	// An INDEXED element (`[N]T{k: v}`) places its value at the constant index
-	// k; an unkeyed element follows the previous index + 1 (Go array-literal
-	// semantics — `[5]int{1: 10, 3: 30}` is {0,10,0,30,0}).  A purely positional
-	// literal keeps the over-count check (IR-gen stores element i at index i,
-	// so an over-count writes past the fixed-size alloca — memory-unsafety); a
-	// keyed literal's bounds are enforced per-element below (the element COUNT
-	// is not the measure — `[5]int{4: 1}` is one element at index 4).
+	// A purely positional literal keeps the over-count check (IR-gen stores
+	// element i at index i, so an over-count writes past the fixed-size alloca —
+	// memory-unsafety); a keyed literal's bounds are enforced per element
+	// (checkIndexedElems: the element COUNT is not the measure — `[5]int{4: 1}`
+	// is one element at index 4).
 	var anyKey bool = false
 	for i := 0; i < len(e.Elems); i++ {
 		if e.Elems[i].Key != nil {
@@ -255,10 +253,29 @@ func checkArrayLit(c @Checker, e @ast.Expr, at @types.Type) {
 	if !dependent && !anyKey && cast(int64, len(e.Elems)) > at.ArrayLen {
 		addCheckError(c, e.Pos, "too many elements in array literal")
 	}
+	_ = checkIndexedElems(c, e, at.Elem, !dependent, at.ArrayLen, "array")
+}
+
+// checkIndexedElems checks the elements of an array or slice literal e (what names
+// which, for the errors) against elem, its element type.  An INDEXED element (`k: v`)
+// places its value at the constant index k; an unkeyed element follows the previous
+// index + 1 (expr.composite.array.indexed — `[5]int{1: 10, 3: 30}` is {0,10,0,30,0}).
+// Each index is a non-negative integer constant, taken once, and below bound when
+// bounded; it is stamped on its element (KeyVal / KeyKnown) for IR-gen.  It returns
+// the highest valid index plus one: a slice literal's length.
+func checkIndexedElems(c @Checker, e @ast.Expr, elem @types.Type, bounded bool, bound int64,
+		what *[]readonly char) int64 {
+	var outOfBounds @[]char = buf.Concat(what, " literal index out of bounds")
 	// seen guards against a duplicate index (`[3]int{0: 1, 0: 2}`); it holds the
 	// indices the elements take, so it is bounded by the element count, not the
-	// array's length (`[1 << 40]int8{}` is valid).
+	// array's length (`[1 << 40]int8{}` is valid).  A literal with no key takes
+	// the indices 0, 1, ... once each, so it keeps none.
+	var anyKey bool = false
+	for i := 0; i < len(e.Elems); i++ {
+		if e.Elems[i].Key != nil { anyKey = true }
+	}
 	var seen @table.Table[int64, bool, indexHasher, indexEq] = newIndexSet()
+	var length int64 = 0
 	var nextIdx int64 = 0
 	for i := 0; i < len(e.Elems); i++ {
 		var idx int64 = nextIdx
@@ -267,7 +284,7 @@ func checkArrayLit(c @Checker, e @ast.Expr, at @types.Type) {
 			// A key whose type is a mistake, or a type over one, had that mistake
 			// reported: it is not also "not an integer".
 			if kt != nil && !kt.IsInteger() && !overErrType(kt) {
-				addCheckError(c, e.Elems[i].Key.Pos, "array literal index must be an integer")
+				addCheckError(c, e.Elems[i].Key.Pos, buf.Concat(what, " literal index must be an integer"))
 			}
 			var kc constval.Value
 			var kst int
@@ -280,37 +297,42 @@ func checkArrayLit(c @Checker, e @ast.Expr, at @types.Type) {
 				// reported is POISONED): check the value alone, without
 				// index bookkeeping, so no bounds / duplicate error follows.
 				// An integer constant past the target's int is past every
-				// array's bounds.
+				// array's bounds, and every slice's.
 				if kst == constval.OK && !kc.IsBool {
-					addCheckError(c, e.Elems[i].Value.Pos, "array literal index out of bounds")
+					addCheckError(c, e.Elems[i].Value.Pos, outOfBounds)
 				} else if kst != constval.POISONED {
-					addCheckError(c, e.Elems[i].Key.Pos, "array literal index must be a constant")
+					addCheckError(c, e.Elems[i].Key.Pos, buf.Concat(what, " literal index must be a constant"))
 				}
-				var bvt @types.Type = checkExprWithFVHint(c, e.Elems[i].Value, at.Elem)
-				if !assignableOrBorrowsIface(c, e.Elems[i].Value, bvt, at.Elem) {
-					errCannotAssign(c, e.Elems[i].Value.Pos, bvt, at.Elem)
+				var bvt @types.Type = checkExprWithFVHint(c, e.Elems[i].Value, elem)
+				if !assignableOrBorrowsIface(c, e.Elems[i].Value, bvt, elem) {
+					errCannotAssign(c, e.Elems[i].Value.Pos, bvt, elem)
 				}
 				continue
 			}
 			idx = kv
-			// Stamp the validated index so IR-gen (genArrayLit) uses THIS
-			// value rather than folding the key again.
+			// Stamp the validated index so IR-gen (genArrayLit, sliceLitIndices)
+			// uses THIS value rather than folding the key again.
 			e.Elems[i].KeyVal = kv
 			e.Elems[i].KeyKnown = true
 		}
-		if idx < 0 || (!dependent && idx >= at.ArrayLen) {
-			addCheckError(c, e.Elems[i].Value.Pos, "array literal index out of bounds")
-		} else if seen.Has(idx) {
-			addCheckError(c, e.Elems[i].Value.Pos, "duplicate index in array literal")
+		if idx < 0 || (bounded && idx >= bound) {
+			addCheckError(c, e.Elems[i].Value.Pos, outOfBounds)
 		} else {
-			seen.Put(idx, true)
+			if idx >= length { length = idx + 1 }
+			if anyKey && seen.Has(idx) {
+				addCheckError(c, e.Elems[i].Value.Pos,
+						buf.Concat("duplicate index in ", buf.Concat(what, " literal")))
+			} else if anyKey {
+				seen.Put(idx, true)
+			}
 		}
-		var vt @types.Type = checkExprWithFVHint(c, e.Elems[i].Value, at.Elem)
-		if !assignableOrBorrowsIface(c, e.Elems[i].Value, vt, at.Elem) {
-			errCannotAssign(c, e.Elems[i].Value.Pos, vt, at.Elem)
+		var vt @types.Type = checkExprWithFVHint(c, e.Elems[i].Value, elem)
+		if !assignableOrBorrowsIface(c, e.Elems[i].Value, vt, elem) {
+			errCannotAssign(c, e.Elems[i].Value.Pos, vt, elem)
 		}
 		nextIdx = idx + 1
 	}
+	return length
 }
 
 // newIndexSet returns an empty set of array-literal indices (checkArrayLit).

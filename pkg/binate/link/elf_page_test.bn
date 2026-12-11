@@ -1,0 +1,231 @@
+package "pkg/binate/link"
+
+import "pkg/binate/asm/assemble"
+import "pkg/binate/buf"
+import "pkg/builtins/testing"
+import "pkg/std/os"
+
+// The page a link's own ELF layout puts its load segments on (elfPageSize).  (fail is in
+// parse_elf_test.bn, testTmpDir in link_test.bn, writeBytes in parse_ar_test.bn, fakeLibcDirs in
+// libsearch_test.bn.)
+
+// TestElfPageSizeByMachine: AArch64's and arm32's load segments are on 64 KiB pages, as lld and
+// GNU ld align them, and x86-64's on 4 KiB ones.
+func TestElfPageSizeByMachine() testing.TestResult {
+	if elfPageSize(EM_AARCH64) != 0x10000 { return fail("aarch64's page is not 64 KiB") }
+	if elfPageSize(EM_ARM) != 0x10000 { return fail("arm32's page is not 64 KiB") }
+	if elfPageSize(EM_X86_64) != 0x1000 { return fail("x86-64's page is not 4 KiB") }
+	return ""
+}
+
+// assembleOn assembles src for arch as a Linux ELF object at dir/name.o, returning its path or ""
+// on failure.
+func assembleOn(dir *[]readonly char, name *[]readonly char, arch *[]readonly char,
+		src *[]readonly char) @[]char {
+	var stem @[]char = buf.Concat(buf.Concat(dir, "/"), name)
+	var sPath @[]char = buf.Concat(stem, ".s")
+	if !writeBytes(sPath, buf.CopyStr(src)) { return "" }
+	var oPath @[]char = buf.Concat(stem, ".o")
+	ok, _ := assemble.AssembleFile(sPath, oPath, arch, "linux")
+	if !ok { return "" }
+	return oPath
+}
+
+// pagedLoads checks the PT_LOADs of the ELF executable data, in the order its program headers
+// list them: each one's p_align is page, its p_offset is congruent to its p_vaddr modulo page, each
+// starts on a page past the last page of the one before, so no two share a page, and its bytes
+// start in the file within 256 of where the one before's end, as lld and GNU ld write them -- no
+// fill.  It returns "" or what it found wrong, and the first PT_LOAD's p_vaddr.
+func pagedLoads(data *[]readonly uint8, page int) (@[]readonly char, uint64) {
+	var elf32 bool = data[4] == 1
+	var phoff int = cast(int, u64(data, 32))
+	var phentsize int = u16(data, 54)
+	var phnum int = u16(data, 56)
+	if elf32 {
+		phoff = cast(int, u32(data, 28))
+		phentsize = u16(data, 42)
+		phnum = u16(data, 44)
+	}
+	var pg uint64 = cast(uint64, page)
+	var first uint64 = cast(uint64, 0)
+	var lastPage uint64 = cast(uint64, 0)
+	var lastFileEnd uint64 = cast(uint64, 0)
+	var loads int = 0
+	for i := 0; i < phnum; i++ {
+		var p int = phoff + i * phentsize
+		if u32(data, p) != cast(int64, PT_LOAD) { continue }
+		var off uint64 = cast(uint64, u64(data, p + 8))
+		var va uint64 = cast(uint64, u64(data, p + 16))
+		var filesz uint64 = cast(uint64, u64(data, p + 32))
+		var memsz uint64 = cast(uint64, u64(data, p + 40))
+		var align uint64 = cast(uint64, u64(data, p + 48))
+		if elf32 {
+			off = cast(uint64, u32(data, p + 4))
+			va = cast(uint64, u32(data, p + 8))
+			filesz = cast(uint64, u32(data, p + 16))
+			memsz = cast(uint64, u32(data, p + 20))
+			align = cast(uint64, u32(data, p + 28))
+		}
+		if align != pg { return "a PT_LOAD's p_align is not the page", first }
+		if off % pg != va % pg { return "a PT_LOAD's p_offset is not congruent to its p_vaddr", first }
+		if loads == 0 {
+			first = va
+		} else if va / pg <= lastPage {
+			return "two PT_LOADs share a page", first
+		} else if off < lastFileEnd || off - lastFileEnd >= cast(uint64, 256) {
+			return "a PT_LOAD's bytes do not follow the one before's in the file", first
+		}
+		lastPage = (va + memsz - 1) / pg
+		lastFileEnd = off + filesz
+		loads = loads + 1
+	}
+	if loads < 2 { return "fewer than two PT_LOADs", first }
+	return "", first
+}
+
+// markedWord returns the little-endian word of size bytes after the first 8-byte marker
+// 0x1122334455667788 in data, and whether data has one.
+func markedWord(data *[]readonly uint8, size int) (uint64, bool) {
+	var mark @[]uint8 = @[]uint8{0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11}
+	for i := 0; i + 8 + size <= len(data); i++ {
+		var hit bool = true
+		for j := 0; j < 8 && hit; j++ {
+			if data[i + j] != mark[j] { hit = false }
+		}
+		if !hit { continue }
+		var v uint64 = cast(uint64, 0)
+		for j := size - 1; j >= 0; j-- { v = (v << 8) | cast(uint64, data[i + 8 + j]) }
+		return v, true
+	}
+	return cast(uint64, 0), false
+}
+
+// checkPaged checks the executable at path: its PT_LOADs on page (pagedLoads), the first mapping
+// its headers from hdr, where the word of size bytes after the marker -- `__init_array_start`, of
+// an array the link does not have, which lies at the headers -- points, and, with maxFile, the
+// file no longer than that.
+func checkPaged(what *[]readonly char, path *[]readonly char, page int, hdr uint64, size int,
+		maxFile int) testing.TestResult {
+	data, ok := readFile(path)
+	if !ok { return fail(buf.Concat(what, ": cannot read the linked executable")) }
+	if maxFile > 0 && len(data) > maxFile { return fail(buf.Concat(what, ": the file holds fill")) }
+	// bnlint:allow managed-to-raw-assign - live local, read-only borrow
+	var rd *[]readonly uint8 = data
+	msg, first := pagedLoads(rd, page)
+	if len(msg) != 0 { return fail(buf.Concat(buf.Concat(what, ": "), msg)) }
+	if first != hdr { return fail(buf.Concat(what, ": the headers' PT_LOAD is not where expected")) }
+	at, found := markedWord(rd, size)
+	if !found { return fail(buf.Concat(what, ": no marker in the image")) }
+	if at != hdr { return fail(buf.Concat(what, ": __init_array_start is not at the headers")) }
+	return ""
+}
+
+// A static link puts its read-only and writable segments on its machine's page: AArch64's and
+// arm32's 64 KiB, x86-64's 4 KiB.  The headers map from the page their offset is congruent in,
+// below the base: at 0x3F0000 for AArch64's 0x400000, and in the first section's page for
+// AArch64's 0x401000 (bnld's), arm32's 0x11000 (bnld's) and x86-64's 0x400000, so that the small
+// image is under 8 KiB.
+func TestLinkStaticLoadsOnPage() testing.TestResult {
+	var dir @[]char = testTmpDir()
+	if len(dir) == 0 { return fail("cannot create a temporary directory") }
+	defer { os.RemoveAll(dir) }
+	var a64 @[]char = assembleOn(dir, "pg_a64", "aarch64",
+			".section text\n.global _start\n_start: ret\n"
+					".section data\n.uint64 0x1122334455667788\n.uint64 __init_array_start\n")
+	var a32 @[]char = assembleOn(dir, "pg_a32", "arm32",
+			".section text\n.global _start\n_start: bx lr\n"
+					".section data\n.uint32 0x55667788\n.uint32 0x11223344\n.uint32 __init_array_start\n")
+	var x64 @[]char = assembleOn(dir, "pg_x64", "x64", ".section text\n.global _start\n_start: ret\n"
+			".section data\n.uint64 0x1122334455667788\n.uint64 __init_array_start\n")
+	if len(a64) == 0 || len(a32) == 0 || len(x64) == 0 { return fail("cannot assemble") }
+	var out @[]char = buf.Concat(dir, "/pg_exe")
+	var err @[]readonly char = Link(@[]@[]char{buf.CopyStr(a64)}, "_start", EM_AARCH64,
+			cast(uint64, 0x400000), out)
+	if len(err) != 0 { return fail(buf.Concat("aarch64 Link failed: ", err)) }
+	var r testing.TestResult = checkPaged("aarch64", out, 0x10000, cast(uint64, 0x3F0000), 8, 0)
+	if len(r) != 0 { return r }
+	err = Link(@[]@[]char{buf.CopyStr(a64)}, "_start", EM_AARCH64, cast(uint64, 0x401000), out)
+	if len(err) != 0 { return fail(buf.Concat("aarch64 Link at 0x401000 failed: ", err)) }
+	r = checkPaged("aarch64 at 0x401000", out, 0x10000, cast(uint64, 0x400000), 8, 0x2000)
+	if len(r) != 0 { return r }
+	err = Link(@[]@[]char{buf.CopyStr(a32)}, "_start", EM_ARM, cast(uint64, 0x11000), out)
+	if len(err) != 0 { return fail(buf.Concat("arm32 Link failed: ", err)) }
+	r = checkPaged("arm32", out, 0x10000, cast(uint64, 0x10000), 4, 0x2000)
+	if len(r) != 0 { return r }
+	err = Link(@[]@[]char{buf.CopyStr(x64)}, "_start", EM_X86_64, cast(uint64, 0x400000), out)
+	if len(err) != 0 { return fail(buf.Concat("x86-64 Link failed: ", err)) }
+	return checkPaged("x86-64", out, 0x1000, cast(uint64, 0x3FF000), 8, 0x2000)
+}
+
+// A dynamic AArch64 link puts its segments on 64 KiB pages too, its headers at 0x3F0000 for a base
+// of 0x400000 and, for one of 0x401000, in the page the first section starts, 0x400000, the small
+// image then under 12 KiB.
+func TestLinkDynElfLoadsOnPage() testing.TestResult {
+	var dir @[]char = testTmpDir()
+	if len(dir) == 0 { return fail("cannot create a temporary directory") }
+	defer { os.RemoveAll(dir) }
+	var obj @[]char = assembleOn(dir, "pg_dyn", "aarch64",
+			".section text\n.global _start\n.global exit\n_start: bl exit\n"
+					".section data\n.uint64 0x1122334455667788\n.uint64 __init_array_start\n")
+	if len(obj) == 0 { return fail("cannot assemble") }
+	var bases @[]uint64 = @[]uint64{cast(uint64, 0x400000), cast(uint64, 0x401000)}
+	var hdrs @[]uint64 = @[]uint64{cast(uint64, 0x3F0000), cast(uint64, 0x400000)}
+	var maxFiles @[]int = @[]int{0, 0x3000}
+	var out @[]char = buf.Concat(dir, "/pg_dynexe")
+	for i := 0; i < 2; i++ {
+		var err @[]readonly char = LinkDynElf(@[]@[]char{buf.CopyStr(obj)}, "_start", EM_AARCH64,
+				bases[i], out, make_slice(@[]char, 0), fakeLibcDirs(dir, EM_AARCH64, make_slice(@[]char, 0)))
+		if len(err) != 0 { return fail(buf.Concat("LinkDynElf failed: ", err)) }
+		var r testing.TestResult = checkPaged("dynamic aarch64", out, 0x10000, hdrs[i], 8, maxFiles[i])
+		if len(r) != 0 { return r }
+	}
+	return ""
+}
+
+// An all-`.tbss` template before a writable section aligned past it lies below the writable
+// segment, the group a page past the read-only end: its PT_TLS header's offset is just before
+// that segment's bytes, congruent to its address, within the file -- static (AArch64, x86-64)
+// and dynamic (AArch64).
+func TestTbssTemplateOffsetBelowWritableSegment() testing.TestResult {
+	var dir @[]char = testTmpDir()
+	if len(dir) == 0 { return fail("cannot create a temporary directory") }
+	defer { os.RemoveAll(dir) }
+	var tail *[]readonly char = ".section tbss\n.p2align 2\ntv: .zero 4\n.section data\n.p2align 4\n"
+			"d: .uint64 1\n"
+	var a64 @[]char = assembleOn(dir, "tb_a64", "aarch64",
+			buf.Concat(".section text\n.global _start\n_start: ret\n", tail))
+	var a64d @[]char = assembleOn(dir, "tb_a64d", "aarch64",
+			buf.Concat(".section text\n.global _start\n.global exit\n_start: bl exit\n", tail))
+	var x64 @[]char = assembleOn(dir, "tb_x64", "x64",
+			buf.Concat(".section text\n.global _start\n_start: ret\n", tail))
+	if len(a64) == 0 || len(a64d) == 0 || len(x64) == 0 { return fail("cannot assemble") }
+	var out @[]char = buf.Concat(dir, "/tb_exe")
+	var whats @[]*[]readonly char = @[]*[]readonly char{"aarch64 static", "x86-64 static",
+			"aarch64 dynamic"}
+	for i := 0; i < len(whats); i++ {
+		var err @[]readonly char
+		var page int = 0x10000
+		if i == 0 {
+			err = Link(@[]@[]char{buf.CopyStr(a64)}, "_start", EM_AARCH64, cast(uint64, 0x401000), out)
+		}
+		if i == 1 {
+			err = Link(@[]@[]char{buf.CopyStr(x64)}, "_start", EM_X86_64, cast(uint64, 0x400000), out)
+			page = 0x1000
+		}
+		if i == 2 {
+			err = LinkDynElf(@[]@[]char{buf.CopyStr(a64d)}, "_start", EM_AARCH64, cast(uint64, 0x401000),
+					out, make_slice(@[]char, 0), fakeLibcDirs(dir, EM_AARCH64, make_slice(@[]char, 0)))
+		}
+		if len(err) != 0 { return fail(buf.Concat(buf.Concat(whats[i], ": "), err)) }
+		data, ok := readFile(out)
+		if !ok { return fail(buf.Concat(whats[i], ": cannot read the executable")) }
+		// bnlint:allow managed-to-raw-assign - live local, read-only borrow
+		var rd *[]readonly uint8 = data
+		off, va, filesz, _, _, _, found := tlsPhdr(rd, false)
+		if !found { return fail(buf.Concat(whats[i], ": no PT_TLS")) }
+		if off + filesz > len(data) || cast(uint64, off % page) != va % cast(uint64, page) {
+			return fail(buf.Concat(whats[i], ": PT_TLS's offset is not where its bytes would be"))
+		}
+	}
+	return ""
+}

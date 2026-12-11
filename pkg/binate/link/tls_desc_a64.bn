@@ -1,0 +1,93 @@
+package "pkg/binate/link"
+
+import "pkg/binate/buf"
+
+// AArch64's TLS descriptor sequences (clang's code for a thread-local variable it may not reach
+// by initial-exec, and GCC's under its default -mtls-dialect=desc), which bnld rewrites as lld
+// and GNU ld rewrite them in an executable (the only output bnld writes): `adrp x0,
+// :tlsdesc:x` (TLSDESC_ADR_PAGE21), `ldr x1, [x0, :tlsdesc_lo12:x]` (TLSDESC_LD64_LO12), `add
+// x0, x0, :tlsdesc_lo12:x` (TLSDESC_ADD_LO12) and `.tlsdesccall x` / `blr x1` (TLSDESC_CALL)
+// leave x's offset from the thread pointer in x0, so the rewrite loads that offset into x0.
+
+// isAArch64TlsDescReloc reports whether a relocation of kind, in an object for machine, belongs
+// to an AArch64 TLS descriptor sequence bnld rewrites (relaxAArch64TlsDesc): TLSDESC_ADR_PAGE21,
+// TLSDESC_LD64_LO12, TLSDESC_ADD_LO12, TLSDESC_CALL.
+func isAArch64TlsDescReloc(machine int, kind int) bool {
+	return machine == EM_AARCH64 &&
+			(kind == R_AARCH64_TLSDESC_ADR_PAGE21 || kind == R_AARCH64_TLSDESC_LD64_LO12 ||
+					kind == R_AARCH64_TLSDESC_ADD_LO12 || kind == R_AARCH64_TLSDESC_CALL)
+}
+
+// relaxAArch64TlsDesc rewrites the AArch64 TLS descriptor instruction of relocation rel of
+// object o of t, its field at byteLoc in data (address p), as lld rewrites it, into x0:
+//   - for the program's own symbol (imp false, x its offset from the thread pointer): the ADRP
+//     into `movz x0, #v[31:16], lsl 16` and the LDR into `movk x0, #v[15:0]`, v = x + A (lld
+//     and GNU ld alike), which must lie in [0, 2^32) at each of the four relocations, as lld
+//     checks (GNU ld drops the bits above).
+//   - for a shared library's (imp, x the address of its GOT slot, which the loader fills): the
+//     ADRP into `adrp x0, slot` and the LDR into `ldr x0, [x0, slot lo12]` (GNU ld keeps the
+//     ADRP's register and the LDR's base).  With an addend the slot is one of its own, which the
+//     loader fills with the offset plus the addend (got_tls.bn), as an initial-exec reference's
+//     is -- lld loads the word A bytes past the import's slot, and GNU ld drops the addend.
+//   - the ADD and the BLR into nops.
+// Each instruction must be the one its kind names -- ADRP, a 64-bit LDR (unsigned offset), a
+// 64-bit unshifted ADD (immediate) into x0, the descriptor call's argument, and BLR -- where lld
+// and GNU ld overwrite any instruction.  Returns "" or an error: another instruction, the field
+// past data, v out of range, or the patcher's.
+func relaxAArch64TlsDesc(t @SymbolTable, o int, rel InputReloc, imp bool, x int64, p uint64,
+		data @[]uint8, byteLoc int, symName *[]readonly char) @[]readonly char {
+	var obj @InputObject = t.Objs[o]
+	if byteLoc < 0 || byteLoc + 4 > len(data) {
+		return buf.Concat("relocation offset out of range in ", obj.Path)
+	}
+	// bnlint:allow managed-to-raw-assign - live local, read-only borrow
+	var r *[]readonly uint8 = data
+	var insn int64 = u32(r, byteLoc)
+	var v int64 = x + rel.Addend // for the program's own symbol, its offset plus the addend
+	if !imp && (v < 0 || v >= 0x100000000) {
+		return buf.Concat("TLS descriptor offset out of the 32 bits MOVZ / MOVK take for ", symName)
+	}
+	if rel.Kind == R_AARCH64_TLSDESC_ADD_LO12 || rel.Kind == R_AARCH64_TLSDESC_CALL {
+		if rel.Kind == R_AARCH64_TLSDESC_ADD_LO12 && (insn & 0xffc0001f) != 0x91000000 {
+			return buf.Concat(
+					"R_AARCH64_TLSDESC_ADD_LO12 on an instruction other than a 64-bit ADD "
+							"(immediate) into x0, for ",
+					symName)
+		}
+		if rel.Kind == R_AARCH64_TLSDESC_CALL && (insn & 0xfffffc1f) != 0xd63f0000 {
+			return buf.Concat("R_AARCH64_TLSDESC_CALL on an instruction other than BLR, for ", symName)
+		}
+		writeU32(data, byteLoc, 0xd503201f)
+		return ""
+	}
+	var adrp bool = rel.Kind == R_AARCH64_TLSDESC_ADR_PAGE21
+	if adrp && (insn & 0x9f000000) != 0x90000000 {
+		return buf.Concat("R_AARCH64_TLSDESC_ADR_PAGE21 on an instruction other than ADRP, for ", symName)
+	}
+	if !adrp && !isLd64GotWord(insn) {
+		return buf.Concat("R_AARCH64_TLSDESC_LD64_LO12 on an instruction other than a 64-bit LDR, for ",
+				symName)
+	}
+	if imp {
+		var slot uint64 = bit_cast(uint64, x)
+		if rel.Addend != 0 {
+			a, ok := t.tlsGotSlotAddr(o, rel)
+			if !ok { return buf.Concat("internal error: no thread-local GOT slot for ", symName) }
+			slot = a
+		}
+		if adrp {
+			writeU32(data, byteLoc, 0x90000000)
+			return patchAArch64(data, byteLoc, R_AARCH64_ADR_PREL_PG_HI21, 0, slot, p, symName, obj.Path,
+					false)
+		}
+		writeU32(data, byteLoc, 0xf9400000)
+		return patchAArch64(data, byteLoc, R_AARCH64_LDST64_ABS_LO12_NC, 0, slot, p, symName, obj.Path,
+				false)
+	}
+	if adrp {
+		writeU32(data, byteLoc, 0xd2a00000 | (((v >> 16) & 0xffff) << 5))
+	} else {
+		writeU32(data, byteLoc, 0xf2800000 | ((v & 0xffff) << 5))
+	}
+	return ""
+}

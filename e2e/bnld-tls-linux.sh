@@ -16,6 +16,9 @@
 # rewrites into a load of the thread pointer; a static link of those defines no __tls_get_addr.
 # Both are built with -mtls-dialect=gnu2 too, whose TLS descriptor sequences bnld rewrites the
 # same ways, tls.c's reaching its variables from _TLS_MODULE_BASE_, which bnld defines.
+# On aarch64 both are built with -fpic too, whose TLS descriptor sequences (clang's only
+# general- and local-dynamic code there) bnld rewrites into local-exec, or initial-exec for the
+# library's.
 # An arm32 link must load at 0x10000, lld's and GNU ld's arm32 base, and its e_flags say EABI 5,
 # hard-float.
 #   * static  — a freestanding program: rt.c finds the PT_TLS header through the auxiliary
@@ -461,6 +464,8 @@ cc_obj aarch64-linux-gnu tls -ftls-model=local-exec
 cc_obj aarch64-linux-gnu tlsdefs
 cc_obj aarch64-linux-gnu tlsuse
 cc_obj aarch64-linux-gnu tlsusetiny -mcmodel=tiny
+cc_obj aarch64-linux-gnu tlsusepic -fPIC
+cc_obj aarch64-linux-gnu tlspic -fPIC -fvisibility=hidden
 cc_obj aarch64-linux-gnu rt
 asm_obj linux-aarch64 start_a64 <<'EOF'
 .section text
@@ -498,10 +503,18 @@ link_exe tlsietiny_static_a64 -target linux-aarch64 "$TMP/start_a64.o" \
         "$TMP/rt-aarch64-linux-gnu.o" "$TMP/tlsusetiny-aarch64-linux-gnu.o" \
         "$TMP/tlsdefs-aarch64-linux-gnu.o"
 echo "PASS: tlsietiny_static_a64 (initial-exec GOT slots) links to a static aarch64 ELF"
+link_exe tlsdesc_static_a64 -target linux-aarch64 "$TMP/start_a64.o" "$TMP/rt-aarch64-linux-gnu.o" \
+        "$TMP/tlsusepic-aarch64-linux-gnu.o" "$TMP/tlsdefs-aarch64-linux-gnu.o"
+echo "PASS: tlsdesc_static_a64 (TLS descriptors) links to a static aarch64 ELF"
+link_exe tlsdeschid_static_a64 -target linux-aarch64 "$TMP/start_a64.o" \
+        "$TMP/rt-aarch64-linux-gnu.o" "$TMP/tlspic-aarch64-linux-gnu.o"
+echo "PASS: tlsdeschid_static_a64 (TLS descriptors of hidden variables) links (aarch64)"
 can_run aarch64 linux/arm64 /lib/ld-linux-aarch64.so.1
 run_check tls_static_a64 linux/arm64
 run_check tlsie_static_a64 linux/arm64
 run_check tlsietiny_static_a64 linux/arm64
+run_check tlsdesc_static_a64 linux/arm64
+run_check tlsdeschid_static_a64 linux/arm64
 if SYSROOT="$(linux_libc_sysroot aarch64 "$TMP/sysroot_a64")"; then
     link_exe tls_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" "$TMP/dynstart_a64.o" \
             "$TMP/tls-aarch64-linux-gnu.o"
@@ -516,6 +529,15 @@ if SYSROOT="$(linux_libc_sysroot aarch64 "$TMP/sysroot_a64")"; then
             "$TMP/tlsdefs-aarch64-linux-gnu.o"
     echo "PASS: tlsietiny_dyn_a64 (initial-exec GOT slots) links to a dynamic aarch64 ELF"
     run_check tlsietiny_dyn_a64 linux/arm64
+    link_exe tlsdesc_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" \
+            "$TMP/dynstart_a64.o" "$TMP/tlsusepic-aarch64-linux-gnu.o" \
+            "$TMP/tlsdefs-aarch64-linux-gnu.o"
+    echo "PASS: tlsdesc_dyn_a64 (TLS descriptors) links to a dynamic aarch64 ELF"
+    run_check tlsdesc_dyn_a64 linux/arm64
+    link_exe tlsdeschid_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" \
+            "$TMP/dynstart_a64.o" "$TMP/tlspic-aarch64-linux-gnu.o"
+    echo "PASS: tlsdeschid_dyn_a64 (TLS descriptors of hidden variables) links (aarch64)"
+    run_check tlsdeschid_dyn_a64 linux/arm64
     if so_lib aarch64-linux-gnu lib_a64; then
         link_lib_exe tlslib_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" \
                 -L "$TMP/lib_a64" -ltlsdefs "$TMP/dynstart_a64.o" "$TMP/tlsuse-aarch64-linux-gnu.o"
@@ -526,6 +548,11 @@ if SYSROOT="$(linux_libc_sysroot aarch64 "$TMP/sysroot_a64")"; then
                 "$TMP/tlsusetiny-aarch64-linux-gnu.o"
         echo "PASS: tlslibtiny_dyn_a64 (literal loads of a library's slots) links to an aarch64 ELF"
         run_check tlslibtiny_dyn_a64 linux/arm64 lib_a64
+        link_lib_exe tlsdesclib_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" \
+                -L "$TMP/lib_a64" -ltlsdefs "$TMP/dynstart_a64.o" \
+                "$TMP/tlsusepic-aarch64-linux-gnu.o"
+        echo "PASS: tlsdesclib_dyn_a64 (TLS descriptors of a library's variables) links (aarch64)"
+        run_check tlsdesclib_dyn_a64 linux/arm64 lib_a64
     else
         echo "SKIP: tlslib_dyn_a64 needs ld.lld to build libtlsdefs.so"
     fi

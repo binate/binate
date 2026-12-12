@@ -1,0 +1,172 @@
+package "pkg/binate/link"
+
+import "pkg/binate/buf"
+
+// AArch64's local-dynamic sequences (GNU as's `:tlsldm:` / `:tlsldm_lo12_nc:`; GCC and clang write
+// TLS descriptors instead), which bnld rewrites in an executable as GNU ld does (lld 21 links
+// none): `adrp x0, :tlsldm:x` (TLSLD_ADR_PAGE21) / `add x0, x0, :tlsldm_lo12_nc:x`
+// (TLSLD_ADD_LO12_NC) / `bl __tls_get_addr` / nop, or the tiny model's `adr x0, :tlsldm:x`
+// (TLSLD_ADR_PREL21) / bl / nop, leave the address of the module's thread-local block in x0, which
+// the rewrite makes from the thread pointer: `mrs x0, tpidr_el0` / `add x0, x0, #start` and a nop,
+// start the block's offset (tlsModuleBlockStart).  GNU ld 2.46 adds 16, the control block's size,
+// whatever the block's alignment -- past 16 that misses the block, which its other references
+// (TPREL, and IE and TLSDESC of _TLS_MODULE_BASE_) put at the aligned start -- so bnld adds the
+// aligned start.  The reader pairs each sequence with its call (a64TlsCalls), whose relocation it
+// drops, as x86-64's (tls_gd_x64.bn), and checks that each ADRP has its ADD.  The block's
+// variables are then reached by DTPREL offsets, each a variable's offset in the block (relocateTls,
+// by a64DtprelAsTprel), as GNU ld makes them, a negative one in a checked MOVW chunk an error as
+// in GNU ld; _TLS_MODULE_BASE_ is at the block's start, and with no thread-local storage it is
+// undefined, as in GNU ld.
+
+// isAArch64TlsLdReloc reports whether a relocation of kind, in an object for machine, belongs to
+// an AArch64 local-dynamic sequence bnld rewrites (relaxAArch64TlsLd): TLSLD_ADR_PREL21,
+// TLSLD_ADR_PAGE21, TLSLD_ADD_LO12_NC.
+func isAArch64TlsLdReloc(machine int, kind int) bool {
+	return machine == EM_AARCH64 &&
+			(kind == R_AARCH64_TLSLD_ADR_PREL21 || kind == R_AARCH64_TLSLD_ADR_PAGE21 ||
+					kind == R_AARCH64_TLSLD_ADD_LO12_NC)
+}
+
+// a64DtprelAsTprel returns the local-exec kind whose field an AArch64 DTPREL relocation of kind,
+// in an object for machine, fills alike (patchAArch64TlsLe) -- TLSLD_MOVW_DTPREL_G2 ..
+// TLSLD_LDST64_DTPREL_LO12_NC to TLSLE_MOVW_TPREL_G2 .. TLSLE_LDST64_TPREL_LO12_NC, the LDST128
+// two to theirs -- or -1 for another kind.
+func a64DtprelAsTprel(machine int, kind int) int {
+	if machine != EM_AARCH64 { return -1 }
+	if kind >= R_AARCH64_TLSLD_MOVW_DTPREL_G2 && kind <= R_AARCH64_TLSLD_LDST64_DTPREL_LO12_NC {
+		return kind - R_AARCH64_TLSLD_MOVW_DTPREL_G2 + R_AARCH64_TLSLE_MOVW_TPREL_G2
+	}
+	if kind == R_AARCH64_TLSLD_LDST128_DTPREL_LO12 { return R_AARCH64_TLSLE_LDST128_TPREL_LO12 }
+	if kind == R_AARCH64_TLSLD_LDST128_DTPREL_LO12_NC { return R_AARCH64_TLSLE_LDST128_TPREL_LO12_NC }
+	return -1
+}
+
+// tlsModuleBlockStart returns the offset from the thread pointer of template tt's block on AArch64
+// (tt laid out), past the thread control block (tpOffset of its first byte): what a local-dynamic
+// sequence leaves in x0, and _TLS_MODULE_BASE_'s offset.
+func tlsModuleBlockStart(tt tlsTemplate) int64 { return tpOffset(EM_AARCH64, tt, tt.Addr) }
+
+// isA64DtprelMovwChecked reports whether kind is a checked DTPREL MOVW chunk's
+// (TLSLD_MOVW_DTPREL_G2, G1, G0), of which GNU ld rejects a negative offset ("relocation truncated
+// to fit") where the local-exec patcher would write a MOVN.
+func isA64DtprelMovwChecked(kind int) bool {
+	return kind == R_AARCH64_TLSLD_MOVW_DTPREL_G2 || kind == R_AARCH64_TLSLD_MOVW_DTPREL_G1 ||
+			kind == R_AARCH64_TLSLD_MOVW_DTPREL_G0
+}
+
+// a64TlsCalls checks the call after each local-dynamic sequence of the AArch64 object obj -- after
+// its ADD (TLSLD_ADD_LO12_NC), or the tiny model's ADR (TLSLD_ADR_PREL21) -- which must be the next
+// instruction, a BL of __tls_get_addr (CALL26), and drops the call's relocation (kind 0), as
+// x64TlsCalls does; __tls_get_addr, when only such calls reach it, is TlsCall (markTlsCallOnly).
+// Against each symbol there must be as many ADRPs (TLSLD_ADR_PAGE21) as ADDs: lld has none of these
+// and GNU ld rewrites an ADRP or an ADD alone, leaving x0 not the block's address.  Returns "" or
+// why a sequence cannot be rewritten: its call is missing or of another function (GNU ld 2.46
+// aborts on an assertion with none, and rewrites a call of another), or its ADRP or ADD is.
+func a64TlsCalls(obj @InputObject) @[]readonly char {
+	var dropped bool = false
+	var adrps @[]int = make_slice(int, 0) // per symbol, its sequences' ADRPs and ADDs
+	var adds @[]int = make_slice(int, 0)
+	for r := 0; r < len(obj.Relocs); r++ {
+		var rel InputReloc = obj.Relocs[r]
+		if rel.Kind == R_AARCH64_TLSLD_ADR_PAGE21 || rel.Kind == R_AARCH64_TLSLD_ADD_LO12_NC {
+			if len(adrps) == 0 {
+				adrps = make_slice(int, len(obj.Symbols))
+				adds = make_slice(int, len(obj.Symbols))
+			}
+			if rel.Kind == R_AARCH64_TLSLD_ADR_PAGE21 {
+				adrps[rel.SymIndex] = adrps[rel.SymIndex] + 1
+			} else {
+				adds[rel.SymIndex] = adds[rel.SymIndex] + 1
+			}
+		}
+		if rel.Kind != R_AARCH64_TLSLD_ADD_LO12_NC && rel.Kind != R_AARCH64_TLSLD_ADR_PREL21 { continue }
+		if !a64TlsCallAfter(obj, r) {
+			return tlsRelocError("a local-dynamic relocation not followed by a call of __tls_get_addr",
+					rel.Kind, obj.Symbols[rel.SymIndex].Name, "", obj.Path)
+		}
+		obj.Relocs[r + 1].Kind = 0
+		dropped = true
+	}
+	for sy := 0; sy < len(adrps); sy++ {
+		if adrps[sy] > adds[sy] {
+			return tlsRelocError("a local-dynamic sequence without its R_AARCH64_TLSLD_ADD_LO12_NC",
+					R_AARCH64_TLSLD_ADD_LO12_NC, obj.Symbols[sy].Name, "", obj.Path)
+		}
+		if adrps[sy] < adds[sy] {
+			return tlsRelocError("a local-dynamic sequence without its R_AARCH64_TLSLD_ADR_PAGE21",
+					R_AARCH64_TLSLD_ADR_PAGE21, obj.Symbols[sy].Name, "", obj.Path)
+		}
+	}
+	if dropped { markTlsCallOnly(obj) }
+	return ""
+}
+
+// a64TlsCallAfter reports whether relocation r of the AArch64 object obj is followed, in its
+// section, by a relocation of __tls_get_addr on a BL right after its instruction (a BL's CALL26).
+func a64TlsCallAfter(obj @InputObject, r int) bool {
+	var rel InputReloc = obj.Relocs[r]
+	if r + 1 >= len(obj.Relocs) || rel.SecIndex < 0 || rel.SecIndex >= len(obj.Sections) {
+		return false
+	}
+	var call InputReloc = obj.Relocs[r + 1]
+	if call.SecIndex != rel.SecIndex || call.Offset != rel.Offset + 4 ||
+			!charsEqual(obj.Symbols[call.SymIndex].Name, tlsGetAddrName) {
+		return false
+	}
+	// bnlint:allow managed-to-raw-assign - a view of the section's bytes, which obj keeps
+	var d *[]readonly uint8 = obj.Sections[rel.SecIndex].Data
+	var at int = cast(int, call.Offset)
+	return at >= 0 && at + 4 <= len(d) && (u32(d, at) & 0xfc000000) == 0x94000000
+}
+
+// relaxAArch64TlsLd rewrites the AArch64 local-dynamic instruction whose relocation of kind
+// (addend addend) is at byteLoc in data, its output section's bytes (a64TlsCalls found the call
+// after it in its input section), as GNU ld does, start aside (16 there): the
+// ADRP (TLSLD_ADR_PAGE21) or the tiny model's ADR (TLSLD_ADR_PREL21) into `mrs x0, tpidr_el0`;
+// the ADD after the ADRP (TLSLD_ADD_LO12_NC), or the call after the ADR, into `add x0, x0,
+// #start`, start the block's offset from the thread pointer (tlsModuleBlockStart); and the call
+// after the ADD into a nop.  Each instruction must be what its kind names -- ADRP, ADR into x0, a
+// 64-bit unshifted ADD (immediate) into x0, the call's argument -- where GNU ld overwrites any;
+// the call a64TlsCalls checked.  Returns "" or an error: another instruction, an addend (the
+// sequence names its module, not a variable; GNU ld ignores one), the instructions past the
+// section, or start past the 12 bits ADD takes.
+func relaxAArch64TlsLd(data @[]uint8, byteLoc int, kind int, addend int64, start int64,
+		symName *[]readonly char, objPath *[]readonly char) @[]readonly char {
+	if byteLoc < 0 || byteLoc + 4 > len(data) {
+		return buf.Concat("relocation offset out of range in ", objPath)
+	}
+	if addend != 0 { return buf.Concat("a local-dynamic relocation with an addend, for ", symName) }
+	if start < 0 || start >= 0x1000 {
+		return buf.Concat("the thread-local block starts past the 12 bits an ADD takes, for ", symName)
+	}
+	// bnlint:allow managed-to-raw-assign - live local, read-only borrow
+	var r *[]readonly uint8 = data
+	var insn int64 = u32(r, byteLoc)
+	var add int64 = 0x91000000 | (start << 10) // add x0, x0, #start
+	if kind == R_AARCH64_TLSLD_ADR_PAGE21 {
+		if (insn & 0x9f000000) != 0x90000000 {
+			return buf.Concat("R_AARCH64_TLSLD_ADR_PAGE21 on an instruction other than ADRP, for ", symName)
+		}
+		writeU32(data, byteLoc, 0xd53bd040)
+		return ""
+	}
+	if byteLoc + 8 > len(data) { return buf.Concat("relocation offset out of range in ", objPath) }
+	if kind == R_AARCH64_TLSLD_ADR_PREL21 {
+		if (insn & 0x9f00001f) != 0x10000000 {
+			return buf.Concat(
+					"R_AARCH64_TLSLD_ADR_PREL21 on an instruction other than ADR into x0, for ", symName)
+		}
+		writeU32(data, byteLoc, 0xd53bd040)
+		writeU32(data, byteLoc + 4, add)
+		return ""
+	}
+	if (insn & 0xffc0001f) != 0x91000000 {
+		return buf.Concat(
+				"R_AARCH64_TLSLD_ADD_LO12_NC on an instruction other than a 64-bit ADD (immediate) "
+						"into x0, for ",
+				symName)
+	}
+	writeU32(data, byteLoc, add)
+	writeU32(data, byteLoc + 4, 0xd503201f)
+	return ""
+}

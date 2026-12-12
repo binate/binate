@@ -18,7 +18,11 @@
 # same ways, tls.c's reaching its variables from _TLS_MODULE_BASE_, which bnld defines.
 # On aarch64 both are built with -fpic too, whose TLS descriptor sequences (clang's only
 # general- and local-dynamic code there) bnld rewrites into local-exec, or initial-exec for the
-# library's.
+# library's.  And a bnas object reaches tlsdefs.c's a and e by GNU as's local-dynamic sequences
+# (small and tiny) with DTPREL offsets, and through _TLS_MODULE_BASE_, which no compiler writes
+# on aarch64; bnld rewrites them as GNU ld does but for the block's aligned start, 32 past the
+# thread pointer here (e aligned to 32; GNU ld adds 16 whatever the alignment), and tlsldcheck.c's
+# check() compares what they reach with a's and e's addresses (11 .. 13 when one differs).
 # An arm32 link must load at 0x10000, lld's and GNU ld's arm32 base, and its e_flags say EABI 5,
 # hard-float.
 #   * static  — a freestanding program: rt.c finds the PT_TLS header through the auxiliary
@@ -115,6 +119,21 @@ cp "$TMP/tlsuse.c" "$TMP/tlsusenoplt.c"
 cp "$TMP/tls.c" "$TMP/tlspic.c"
 cp "$TMP/tlsuse.c" "$TMP/tlsusedesc.c"
 cp "$TMP/tls.c" "$TMP/tlsdesc.c"
+cat > "$TMP/tlsldcheck.c" <<'EOF'
+extern __thread int a;
+extern __thread int e;
+int *ld_a(void);
+int *ld_e(void);
+int *ld_base_e(void);
+
+/* 0 when the local-dynamic sequences reach a and e where initial-exec does. */
+int check(void) {
+    if (ld_a() != &a || *ld_a() != 42) return 11;
+    if (ld_e() != &e) return 12;
+    if (ld_base_e() != &e) return 13;
+    return 0;
+}
+EOF
 cat > "$TMP/rt.c" <<'EOF'
 typedef unsigned long u64;
 void set_tp(u64 tp);
@@ -317,7 +336,7 @@ run_check() {
     fi
     if [ "$_code" != 42 ]; then
         echo "FAIL: $1 exited $_code, not 42 (1: an initial value, 2: alignment, 3: a write," \
-                "10: no PT_TLS)" >&2
+                "10: no PT_TLS, 11 .. 13: a local-dynamic address)" >&2
         exit 1
     fi
     echo "PASS: $1 runs (its thread-local variables start right, aligned, and keep writes)"
@@ -466,6 +485,7 @@ cc_obj aarch64-linux-gnu tlsuse
 cc_obj aarch64-linux-gnu tlsusetiny -mcmodel=tiny
 cc_obj aarch64-linux-gnu tlsusepic -fPIC
 cc_obj aarch64-linux-gnu tlspic -fPIC -fvisibility=hidden
+cc_obj aarch64-linux-gnu tlsldcheck
 cc_obj aarch64-linux-gnu rt
 asm_obj linux-aarch64 start_a64 <<'EOF'
 .section text
@@ -493,6 +513,45 @@ _start:
 	csel w0, w1, w0, eq
 	bl exit
 EOF
+asm_obj linux-aarch64 tlsld_a64 <<'EOF'
+.section text
+.global ld_a
+.global ld_e
+.global ld_base_e
+ld_a:
+	stp x29, x30, [sp, #-16]!
+	adrp x0, :tlsldm:a
+	add x0, x0, :tlsldm_lo12_nc:a
+	bl __tls_get_addr
+	nop
+	add x0, x0, :dtprel_hi12:a
+	add x0, x0, :dtprel_lo12_nc:a
+	ldp x29, x30, [sp], #16
+	ret
+ld_e:
+	stp x29, x30, [sp, #-16]!
+	adr x0, :tlsldm:e
+	bl __tls_get_addr
+	nop
+	movz x1, :dtprel_g1:e
+	movk x1, :dtprel_g0_nc:e
+	add x0, x0, x1
+	ldp x29, x30, [sp], #16
+	ret
+ld_base_e:
+	stp x29, x30, [sp, #-16]!
+	adrp x0, :tlsdesc:_TLS_MODULE_BASE_
+	ldr x1, [x0, :tlsdesc_lo12:_TLS_MODULE_BASE_]
+	add x0, x0, :tlsdesc_lo12:_TLS_MODULE_BASE_
+	.tlsdesccall _TLS_MODULE_BASE_
+	blr x1
+	mrs x1, tpidr_el0
+	add x0, x1, x0
+	add x0, x0, :dtprel_hi12:e
+	add x0, x0, :dtprel_lo12_nc:e
+	ldp x29, x30, [sp], #16
+	ret
+EOF
 link_exe tls_static_a64 -target linux-aarch64 "$TMP/start_a64.o" "$TMP/rt-aarch64-linux-gnu.o" \
         "$TMP/tls-aarch64-linux-gnu.o"
 echo "PASS: tls_static_a64 links to a static aarch64 ELF with a PT_TLS header"
@@ -509,12 +568,16 @@ echo "PASS: tlsdesc_static_a64 (TLS descriptors) links to a static aarch64 ELF"
 link_exe tlsdeschid_static_a64 -target linux-aarch64 "$TMP/start_a64.o" \
         "$TMP/rt-aarch64-linux-gnu.o" "$TMP/tlspic-aarch64-linux-gnu.o"
 echo "PASS: tlsdeschid_static_a64 (TLS descriptors of hidden variables) links (aarch64)"
+link_exe tlsld_static_a64 -target linux-aarch64 "$TMP/start_a64.o" "$TMP/rt-aarch64-linux-gnu.o" \
+        "$TMP/tlsldcheck-aarch64-linux-gnu.o" "$TMP/tlsld_a64.o" "$TMP/tlsdefs-aarch64-linux-gnu.o"
+echo "PASS: tlsld_static_a64 (GNU as's local-dynamic sequences) links to a static aarch64 ELF"
 can_run aarch64 linux/arm64 /lib/ld-linux-aarch64.so.1
 run_check tls_static_a64 linux/arm64
 run_check tlsie_static_a64 linux/arm64
 run_check tlsietiny_static_a64 linux/arm64
 run_check tlsdesc_static_a64 linux/arm64
 run_check tlsdeschid_static_a64 linux/arm64
+run_check tlsld_static_a64 linux/arm64
 if SYSROOT="$(linux_libc_sysroot aarch64 "$TMP/sysroot_a64")"; then
     link_exe tls_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" "$TMP/dynstart_a64.o" \
             "$TMP/tls-aarch64-linux-gnu.o"

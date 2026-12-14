@@ -1,0 +1,439 @@
+package "pkg/binate/check"
+
+import "pkg/binate/ast"
+import "pkg/binate/buf"
+import "pkg/binate/token"
+import "pkg/binate/types"
+import "pkg/std/containers/table"
+import "pkg/std/containers/vec"
+
+// A generic's array length can take the length of another generic's instance (`type
+// H[E any] [len(G[E]{})]uint8`) or of a generic function's call (`len(F[E]())`): it then
+// forms a type parameter wherever that generic's own length forms one at a type argument
+// that forms it (lenFormsParam), the generic looked up as the declaration whose length it
+// is sees it (genericScope).  A walk reads each generic once (walkedLenParams), the
+// generics a length goes through first, from a stack, not one inside another: a chain of
+// thousands of generics each reading the next is read without recursion, through generics
+// whose lengths read each other nothing is formed past the cycle, and a chain whose
+// lengths each read two instances of the next is read once per link.
+
+// A genericScope is a generic declaration g, of the package pkg (empty for the one in
+// scope), whose array lengths lenFormsParam reads.  With c nil a length is read from its
+// syntax alone: `len` of an instance or of a call forms nothing.  With deps, a length is
+// read only for the generics it goes through, which deps lists, as if none formed
+// anything -- into a type argument only where the walk has read that its generic forms it
+// (lenParamsDepend), as the read itself goes.
+type genericScope struct {
+	c    @Checker
+	g    @ast.Decl
+	pkg  @[]char
+	deps @lenParamsDeps
+}
+
+// A lenParamsKey names what walkedLenParams reads: the parameters the length of the generic
+// d, of the package pkg, forms (forms) or takes the layout of -- a generic function's
+// result's (fn), or a generic type's.
+type lenParamsKey struct {
+	d     @ast.Decl
+	pkg   @[]char
+	forms bool
+	fn    bool
+}
+
+// A lenParamsDeps lists the generics a length goes through (genericScope.deps), read in the
+// walk w.
+type lenParamsDeps struct {
+	keys @vec.Vec[lenParamsKey]
+	w    @lenParamsWalk
+}
+
+// A lenParamsWalk holds what walkedLenParams has read: each key's parameters (read: set
+// once they are), nil while they are being read, its keys found by their declaration
+// (index: the last key of a declaration, next: the one before it, or -1).  A batch keeps
+// one (DeclBatch.LenParams, keptLenParams) while the generic declarations its answers
+// looked up stand (gen: genericState.Gen), and driving counts the drives reading it.
+// Outside a batch a walk is
+// the outermost call's (genericState.LenParams), or, made while a `len` operand's head
+// chain is followed (inHeadChain), kept until the chain ends (lenChainGeneric), as the
+// parameters genericLenParams finds are (HeadChainFormed): the chain asks at each level.
+type lenParamsWalk struct {
+	keys        @vec.Vec[lenParamsKey]
+	params      @vec.Vec[@[]bool]
+	read        @vec.Vec[bool]
+	index       @table.Table[@ast.Decl, int, instanceDeclHasher, instanceDeclEq]
+	next        @vec.Vec[int]
+	inHeadChain bool
+	gen         int
+	driving     int
+}
+
+// newLenParamsWalk returns a walk with nothing read.
+func newLenParamsWalk() @lenParamsWalk {
+	var w @lenParamsWalk = make(lenParamsWalk)
+	w.keys = vec.New[lenParamsKey]()
+	w.params = vec.New[@[]bool]()
+	w.read = vec.New[bool]()
+	w.index = table.NewTable[@ast.Decl, int, instanceDeclHasher, instanceDeclEq](instanceDeclHasher{},
+			instanceDeclEq{})
+	w.next = vec.New[int]()
+	return w
+}
+
+// keptLenParams returns the walk the batch keeps (DeclBatch.LenParams), made again when the
+// generic declarations or methods have changed since it was made (genericState.Gen) and no
+// drive is reading it: the generics a length names are looked up in them, and a chain of
+// instances each built inside the last asks at each level for the next one's answer, which
+// would be read anew each time.  Nil outside a batch.
+func keptLenParams(c @Checker) @lenParamsWalk {
+	var none @lenParamsWalk
+	var b @DeclBatch = c.Batch
+	if b == nil { return none }
+	var w @lenParamsWalk = b.LenParams
+	if w != nil && (w.gen == c.Generics.Gen || w.driving > 0) { return w }
+	w = newLenParamsWalk()
+	w.gen = c.Generics.Gen
+	b.LenParams = w
+	return w
+}
+
+// walkedLenParams returns the parameters of the generic d, of the package pkg, that its
+// length forms (forms) or takes the layout of -- a generic function's result's when fn
+// (funcResultFormsRead), else a generic type's (genericLenParamsRead) -- read once in the
+// walk (driveLenParams): nil while d's are being read, a cycle.
+func walkedLenParams(c @Checker, d @ast.Decl, pkg *[]readonly char, forms bool, fn bool) @[]bool {
+	var w @lenParamsWalk = keptLenParams(c)
+	if w == nil { w = c.Generics.LenParams }
+	if w != nil {
+		var i int = lenParamsFind(w, d, pkg, forms, fn)
+		if i >= 0 { return w.params.Get(i) }
+		return driveLenParams(c, w, d, pkg, forms, fn)
+	}
+	w = newLenParamsWalk()
+	w.inHeadChain = len(c.Generics.HeadChainDecls) > 0
+	c.Generics.LenParams = w
+	var params @[]bool = driveLenParams(c, w, d, pkg, forms, fn)
+	if !w.inHeadChain {
+		var none @lenParamsWalk
+		c.Generics.LenParams = none
+	}
+	return params
+}
+
+// driveLenParams reads, in the walk w, the parameters of the generic d (walkedLenParams)
+// and of those its length goes through first: from a stack, each generic's length is read
+// for the generics it goes through (lenParamsDeps) as the read itself would go, and those
+// not read yet are pushed one by one; once all are read the length is read again, as it
+// may now go further into the type arguments they form, and once a read lists none not
+// read, the length is read for its parameters, those it goes through found in w.  So a
+// generic is pushed only where the read below needs it, and one found unread is on the
+// stack below: a cycle, nil.  A generic named only in a type argument that its generic
+// does not form is not read with the length: read there, it could find the generic that
+// names it unread, a cycle that is not one.
+func driveLenParams(c @Checker, w @lenParamsWalk, d @ast.Decl, pkg *[]readonly char, forms bool,
+		fn bool) @[]bool {
+	w.driving = w.driving + 1
+	var root int = lenParamsAdd(w, d, pkg, forms, fn)
+	var stack @vec.Vec[int] = vec.New[int]()
+	var listed @vec.Vec[@lenParamsDeps] = vec.New[@lenParamsDeps]()
+	var at @vec.Vec[int] = vec.New[int]()
+	var grew @vec.Vec[bool] = vec.New[bool]()
+	var noDeps @lenParamsDeps
+	stack.Push(root)
+	listed.Push(noDeps)
+	at.Push(0)
+	grew.Push(false)
+	for stack.Len() > 0 {
+		var top int = stack.Len() - 1
+		var k lenParamsKey = w.keys.Get(stack.Get(top))
+		var deps @lenParamsDeps = listed.Get(top)
+		if deps == nil {
+			deps = make(lenParamsDeps)
+			deps.keys = vec.New[lenParamsKey]()
+			deps.w = w
+			_ = readLenParams(c, w, k, deps)
+			listed.Set(top, deps)
+			at.Set(top, 0)
+			grew.Set(top, false)
+		}
+		var j int = at.Get(top)
+		var next int = -1
+		for j < deps.keys.Len() && next < 0 {
+			var dk lenParamsKey = deps.keys.Get(j)
+			j = j + 1
+			if lenParamsFind(w, dk.d, dk.pkg, dk.forms, dk.fn) < 0 {
+				next = lenParamsAdd(w, dk.d, dk.pkg, dk.forms, dk.fn)
+			}
+		}
+		at.Set(top, j)
+		if next >= 0 {
+			grew.Set(top, true)
+			stack.Push(next)
+			listed.Push(noDeps)
+			at.Push(0)
+			grew.Push(false)
+		} else if grew.Get(top) {
+			listed.Set(top, noDeps)
+		} else {
+			var i int = stack.Get(top)
+			w.params.Set(i, readLenParams(c, w, k, noDeps))
+			w.read.Set(i, true)
+			_, _ = stack.Pop()
+			_, _ = listed.Pop()
+			_, _ = at.Pop()
+			_, _ = grew.Pop()
+		}
+	}
+	w.driving = w.driving - 1
+	return w.params.Get(root)
+}
+
+// readLenParams reads, in the walk w, the parameters k names (genericLenParamsRead,
+// funcResultFormsRead), or, with deps, the generics its length goes through.
+func readLenParams(c @Checker, w @lenParamsWalk, k lenParamsKey, deps @lenParamsDeps) @[]bool {
+	if k.fn { return funcResultFormsRead(c, k.d, deps) }
+	return genericLenParamsRead(c, k.d, k.pkg, k.forms, deps, w)
+}
+
+// lenParamsKnown returns the parameters the walk w has read for the generic d of the
+// package pkg, forms or not and a function's or not, and whether it has read them.
+func lenParamsKnown(w @lenParamsWalk, d @ast.Decl, pkg *[]readonly char, forms bool,
+		fn bool) (@[]bool, bool) {
+	var none @[]bool
+	var i int = lenParamsFind(w, d, pkg, forms, fn)
+	if i < 0 || !w.read.Get(i) { return none, false }
+	return w.params.Get(i), true
+}
+
+// lenParamsFind returns the index of the walk w's key for the generic d of the package pkg,
+// forms or not and a function's or not, or -1.
+func lenParamsFind(w @lenParamsWalk, d @ast.Decl, pkg *[]readonly char, forms bool, fn bool) int {
+	i, found := w.index.Get(d)
+	if !found { return -1 }
+	for i >= 0 {
+		var k lenParamsKey = w.keys.Get(i)
+		if k.forms == forms && k.fn == fn && types.CharEq(k.pkg, pkg) { return i }
+		i = w.next.Get(i)
+	}
+	return -1
+}
+
+// lenParamsAdd adds to the walk w the key for the generic d of the package pkg, forms or
+// not and a function's or not, its parameters not read yet, and returns its index.
+func lenParamsAdd(w @lenParamsWalk, d @ast.Decl, pkg *[]readonly char, forms bool, fn bool) int {
+	var i int = w.keys.Len()
+	w.keys.Push(lenParamsKey{d, buf.CopyStr(pkg), forms, fn})
+	var none @[]bool
+	w.params.Push(none)
+	w.read.Push(false)
+	prev, found := w.index.Get(d)
+	if !found { prev = -1 }
+	w.next.Push(prev)
+	w.index.Put(d, i)
+	return i
+}
+
+// lenParamsDepend lists in deps the generic d, of the package pkg, whose length forms its
+// parameters (forms) or takes their layout, a function's result's (fn), and returns them if
+// the walk has read them (lenParamsKnown), else nil: a collecting read goes into a type
+// argument only where they form it, as the read itself does.
+func lenParamsDepend(deps @lenParamsDeps, d @ast.Decl, pkg *[]readonly char, forms bool,
+		fn bool) @[]bool {
+	deps.keys.Push(lenParamsKey{d, buf.CopyStr(pkg), forms, fn})
+	known, _ := lenParamsKnown(deps.w, d, pkg, forms, fn)
+	return known
+}
+
+// typeTakesParam reports whether the type expression te, in a length of s's declaration,
+// forms the type parameter name (forms: typeFormsParam) or holds it by value
+// (typeHoldsParam).
+func typeTakesParam(s genericScope, te @ast.TypeExpr, name *[]readonly char, forms bool) bool {
+	if forms { return typeFormsParam(s, te, name) }
+	return typeHoldsParam(te, name)
+}
+
+// instanceLenForms reports whether the length of the generic type's instance te (`G[A]`, a
+// `len` operand's literal in a length of s's declaration) forms the type parameter name:
+// a type argument there, which mentions name, forms it (typeFormsParam) where the
+// generic's own length forms its parameter (genericLenParams), the generic looked up as
+// s's declaration sees it (scopeLenGeneric).  With s.deps, the generic is listed there
+// instead, and the type arguments it is known to form are read for what they go through.
+func instanceLenForms(s genericScope, te @ast.TypeExpr, name *[]readonly char) bool {
+	if s.c == nil { return false }
+	var base @ast.TypeExpr = instanceBase(te)
+	if base == nil { return false }
+	var mentioned bool = false
+	for j := 0; j < len(te.TypeArgs) && !mentioned; j++ {
+		mentioned = typeExprMentions(te.TypeArgs[j], name)
+	}
+	if !mentioned { return false }
+	d, pkg := scopeLenGeneric(s, base, len(te.TypeArgs))
+	if d == nil { return false }
+	if s.deps != nil {
+		var known @[]bool = lenParamsDepend(s.deps, d, pkg, true, false)
+		for j := 0; j < len(known) && j < len(te.TypeArgs); j++ {
+			if known[j] { _ = typeFormsParam(s, te.TypeArgs[j], name) }
+		}
+		return false
+	}
+	var formed @[]bool = genericLenParams(s.c, d, pkg, true)
+	for j := 0; j < len(formed) && j < len(te.TypeArgs); j++ {
+		if formed[j] && typeFormsParam(s, te.TypeArgs[j], name) { return true }
+	}
+	return false
+}
+
+// callResultLenForms is instanceLenForms for the call x of a generic function's instance
+// (`F[A]()`): its type arguments (exprArgForms) where the length of the function's one
+// result forms its parameter (funcResultForms), the function looked up as s's declaration
+// sees it (scopeGenericFunc); with s.deps, listed there, and the type arguments it is
+// known to form read too.
+func callResultLenForms(s genericScope, x @ast.Expr, name *[]readonly char) bool {
+	if s.c == nil || x.X == nil || x.X.Kind != ast.EXPR_INSTANTIATE_OR_INDEX { return false }
+	var mentioned bool = false
+	for j := 0; j < len(x.X.Args) && !mentioned; j++ {
+		mentioned = exprMentions(x.X.Args[j], name)
+	}
+	if !mentioned { return false }
+	var f @ast.Decl = scopeGenericFunc(s, x.X)
+	if f == nil { return false }
+	if s.deps != nil {
+		var known @[]bool = lenParamsDepend(s.deps, f, "", true, true)
+		for j := 0; j < len(known) && j < len(x.X.Args); j++ {
+			if known[j] { _ = exprArgForms(s, x.X.Args[j], name) }
+		}
+		return false
+	}
+	var formed @[]bool = funcResultForms(s.c, f)
+	for j := 0; j < len(formed) && j < len(x.X.Args); j++ {
+		if formed[j] && exprArgForms(s, x.X.Args[j], name) { return true }
+	}
+	return false
+}
+
+// exprArgForms reports whether the type argument a, written as an expression (`F[A]()`),
+// forms the type parameter name, as it would written as a type (typeFormsParam): a type,
+// the name itself, a pointer to one that forms it, an instance one of whose type
+// arguments does; a package-qualified name never; any other expression when it mentions
+// name (exprMentions).
+func exprArgForms(s genericScope, a @ast.Expr, name *[]readonly char) bool {
+	if a == nil { return false }
+	if a.Kind == ast.EXPR_TYPE && a.TypeRef != nil { return typeFormsParam(s, a.TypeRef, name) }
+	if a.Kind == ast.EXPR_IDENT { return types.CharEq(a.Name, name) }
+	if a.Kind == ast.EXPR_UNARY && a.Op == cast(int, token.STAR) { return exprArgForms(s, a.X, name) }
+	if a.Kind == ast.EXPR_SELECTOR { return false }
+	if a.Kind == ast.EXPR_INSTANTIATE_OR_INDEX {
+		var forms bool = false
+		for j := 0; j < len(a.Args); j++ {
+			if exprArgForms(s, a.Args[j], name) { forms = true }
+		}
+		return forms
+	}
+	return exprMentions(a, name)
+}
+
+// scopeLenGeneric returns the declaration of the generic type base names, with nargs type
+// arguments, in a length of s's declaration, and the path of the package it is looked for
+// in, as that declaration sees it: a generic type's as nextChainGeneric looks up its
+// declared type's names, a generic function's in its declaration's context
+// (funcDeclGenericType).
+func scopeLenGeneric(s genericScope, base @ast.TypeExpr, nargs int) (@ast.Decl, @[]char) {
+	if s.g.Kind == ast.DECL_FUNC { return funcDeclGenericType(s.c, s.g, base, nargs) }
+	return nextChainGeneric(s.c, s.g, s.pkg, base, nargs)
+}
+
+// scopeGenericFunc returns the generic function the instance x (`F[A]`) names in a length
+// of s's declaration, looked up as that declaration sees it (walkGenericFuncDecl): in a
+// generic function's declaration's context (enterFuncDeclContext), or as nextChainGeneric
+// looks up a generic type's names (typeDeclGenericFunc).
+func scopeGenericFunc(s genericScope, x @ast.Expr) @ast.Decl {
+	if s.g.Kind != ast.DECL_FUNC { return typeDeclGenericFunc(s, x) }
+	var saved funcDeclContext = enterFuncDeclContext(s.c, s.g)
+	var f @ast.Decl = walkGenericFuncDecl(s.c, x)
+	leaveFuncDeclContext(s.c, saved)
+	return f
+}
+
+// typeDeclGenericFunc returns the generic function the instance x names in a length of the
+// generic type s.g, looked up in s.g's scope (lookupGenericDeclScope), its package the
+// current one: a qualified name through the imports of s.g's file, an unqualified one as
+// s.g's declaration sees it -- an imported generic's included, its scope its package's,
+// as no table finds a generic function by its package and name.  With s.g's scope not
+// known, an unqualified name of the package in scope is looked up where the length is
+// read; any other is none (nil).
+func typeDeclGenericFunc(s genericScope, x @ast.Expr) @ast.Decl {
+	var qualified bool = x.X != nil && x.X.Kind == ast.EXPR_SELECTOR
+	var defScope @Scope = lookupGenericDeclScope(s.c, s.g)
+	if defScope == nil {
+		var none @ast.Decl
+		if qualified || len(s.pkg) > 0 { return none }
+		return walkGenericFuncDecl(s.c, x)
+	}
+	var savedScope @Scope = s.c.Scope
+	var savedPkgPath @[]char = s.c.curPkgPath
+	s.c.Scope = defScope
+	s.c.curPkgPath = genericTypeDeclPkg(s.c, s.g)
+	var f @ast.Decl = walkGenericFuncDecl(s.c, x)
+	s.c.Scope = savedScope
+	s.c.curPkgPath = savedPkgPath
+	return f
+}
+
+// A funcDeclContext is what enterFuncDeclContext changed, for leaveFuncDeclContext to
+// restore: the scope and package (kind 1), a package declaration's context (kind 2), a
+// `.bni` declaration's (kind 3), or nothing (kind 0).
+type funcDeclContext struct {
+	kind    int
+	scope   @Scope
+	pkgPath @[]char
+	pkgDecl declContext
+	bniDecl bniDeclContext
+}
+
+// enterFuncDeclContext enters the context the declaration of the generic function d is
+// read in, not that of the code that names it: d's home (genericHomeOf) when d is defined,
+// else -- d the batch's or a `.bni`'s being resolved (headInstanceDecl) -- its
+// declaration's context (enterPackageDecl, enterBniDecl).  Where its instance is, a name
+// can be another's: a type parameter of a generic whose length holds the instance (`type
+// W[GP any] [len(H[T2]())]uint8`), or another file's import.
+func enterFuncDeclContext(c @Checker, d @ast.Decl) funcDeclContext {
+	var s funcDeclContext
+	var home @GenericHome = genericHomeOf(c, d)
+	if home != nil && home.Scope != nil {
+		s.kind = 1
+		s.scope = c.Scope
+		s.pkgPath = c.curPkgPath
+		c.Scope = home.Scope
+		c.curPkgPath = home.Pkg
+	} else if c.Batch != nil && same(batchFuncDecl(c.Batch, d.Name), d) {
+		s.kind = 2
+		s.pkgDecl = enterPackageDecl(c, d)
+	} else if c.BniBuild != nil && same(bniFuncDeclNamed(c, d.Name), d) {
+		s.kind = 3
+		s.bniDecl = enterBniDecl(c, d)
+	}
+	return s
+}
+
+// leaveFuncDeclContext restores what enterFuncDeclContext changed (s).
+func leaveFuncDeclContext(c @Checker, s funcDeclContext) {
+	if s.kind == 1 {
+		c.Scope = s.scope
+		c.curPkgPath = s.pkgPath
+	} else if s.kind == 2 {
+		leavePackageDecl(c, s.pkgDecl)
+	} else if s.kind == 3 {
+		leaveBniDecl(c, s.bniDecl)
+	}
+}
+
+// funcDeclGenericType returns the declaration of the generic type base, with nargs type
+// arguments, that the generic function d names, looked up in d's declaration's context
+// (enterFuncDeclContext), and the path of the package it is looked for in; nil for a name
+// that is no generic type.
+func funcDeclGenericType(c @Checker, d @ast.Decl, base @ast.TypeExpr,
+		nargs int) (@ast.Decl, @[]char) {
+	var saved funcDeclContext = enterFuncDeclContext(c, d)
+	g, pkg := headGenericTypeDecl(c, base.Pkg, base.Name, nargs)
+	leaveFuncDeclContext(c, saved)
+	return g, pkg
+}

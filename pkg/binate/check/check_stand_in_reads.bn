@@ -1,0 +1,307 @@
+package "pkg/binate/check"
+
+import "pkg/binate/types"
+
+import "pkg/binate/ast"
+import "pkg/binate/constval"
+import "pkg/std/containers/table"
+import "pkg/stdx/slices"
+
+// A variable whose check is deferred while types are collected (endVarOnDemand) is
+// defined meanwhile with the error type, its stand-in, which an expression reading it
+// takes as an error already reported.  A read of the stand-in may leave the
+// declarations being resolved then -- whose resolution reached the read -- in error
+// with nothing reported: they are recorded as the stand-in's readers
+// (noteStandInRead).  When the variable is checked again, once collection is done
+// (recheckDeferredVars), the check watches for reads of the readers the read left in
+// error (standInWatch, readerInError) -- none when a reader is a variable whose type
+// cycle is reported, a cycle through it reported once (readerCycled).  One that the
+// variable's type needs makes the type depend on the reader, which depends on it: its
+// type cycle (spec decl.var.type-acyclic), reported when the check reports nothing
+// else.  The type needs what its initializer reads when the initializer spells no type
+// at its head, and what its head reads otherwise: a variable, a constant or an alias
+// named (readNeedsReader) -- not a named type, whose layout only an array length needs,
+// nor a function or a method, whose result a call needs only as a head, where a reader
+// is reported already as reentered (resultReentered) -- and an operand of an array
+// length left without a value with nothing reported, whose value needs a reader
+// (noteNeedingOperand, readerPoison).  A length left so by another of its operands
+// alone -- another declaration's error in it -- counts as a silent poison
+// (notePoisonedLen).  A check that reports nothing and has no such read reports that
+// the variable's type was needed while the package's types were collected
+// (errVarNeededDuringCollection), unless a silent poison is in it -- and then too when
+// nothing is reported at all (reportUnpaidPoisons).
+
+// standInRead is a variable whose check was deferred while types were collected and
+// whose stand-in was read then, with the declarations being resolved at those reads,
+// its readers (noteStandInRead).
+type standInRead struct {
+	v       @ast.Decl
+	readers @declSet
+}
+
+// standInWatch is what the check of a deferred variable done again watches for, the
+// readers of its stand-in (watchStandInReaders): the symbols their names are bound to
+// (syms), the named types and aliases among them (named), and the methods (methods),
+// which no name binds.  Its reads of the functions and methods among them are counted
+// (calls), and so are the operands of array lengths whose values need one (operands:
+// noteNeedingOperand).  While the variable's type is found from what the initializer
+// reads (whole: it spells no type at its head, or its head is being typed), the type
+// depends on itself (cycle) when the check names a variable, a constant or an alias
+// among them (readNeedsReader), or an array length is left without a value whose
+// operand's value needs one (readerPoison).  The type arguments the walks over its
+// operands' types have judged are kept with the judgment (judged: argIsOtherError), and
+// what each generic's declaration was found to take of its type parameters' types
+// (takes: genericTakesParam).
+type standInWatch struct {
+	on       bool
+	syms     @[]@Symbol
+	named    @[]@types.Type
+	methods  @[]@types.Method
+	whole    bool
+	calls    int
+	operands int
+	cycle    bool
+	judged   @table.Table[@types.Type, bool, typeIdentityHasher, typeIdentityEq]
+	takes    @table.Table[@ast.Decl, @[]int, instanceDeclHasher, instanceDeclEq]
+}
+
+// noteStandInRead records that the stand-in of v, a variable whose check was deferred
+// while types are collected, is read (StandInReads), with the declarations being
+// resolved: the types being collected, the aliases being resolved, and the constants,
+// variables, functions and methods being resolved (DeclStarts).
+func noteStandInRead(c @Checker, v @ast.Decl) {
+	var b @DeclBatch = c.Batch
+	var i int = standInReadIdx(b, v)
+	if i < 0 {
+		var r standInRead
+		r.v = v
+		r.readers = newDeclSet()
+		b.StandInReads = slices.Append[standInRead](b.StandInReads, r)
+		i = len(b.StandInReads) - 1
+	}
+	var rs @declSet = b.StandInReads[i].readers
+	for j := 0; j < b.TypesCollecting.count(); j++ {
+		addStandInReader(rs, b.TypesCollecting.at(j))
+	}
+	var reg @PendingAliases = c.PendingAliases
+	if reg != nil {
+		for j := 0; j < len(reg.States); j++ {
+			if reg.States[j] == ALIAS_RESOLVING { addStandInReader(rs, reg.Decls[j]) }
+		}
+	}
+	for j := 0; j < b.DeclStarts.Len(); j++ {
+		addStandInReader(rs, b.DeclStarts.Get(j).Decl)
+	}
+}
+
+// addStandInReader adds d, a declaration being resolved, to rs unless it is nil or
+// there already.
+func addStandInReader(rs @declSet, d @ast.Decl) {
+	if d != nil && !rs.has(d) {
+		rs.push(d)
+	}
+}
+
+// standInReadIdx returns the index of v's entry in StandInReads, or -1.
+func standInReadIdx(b @DeclBatch, v @ast.Decl) int {
+	for i := 0; i < len(b.StandInReads); i++ {
+		if same(b.StandInReads[i].v, v) {
+			return i
+		}
+	}
+	return -1
+}
+
+// watchStandInReaders starts the watch (RecheckWatch) for reads of the readers of the
+// stand-in of d, a deferred variable checked again, when its stand-in was read -- unless
+// a reader is a variable whose type cycle is reported (VarsCycled): reading the stand-in,
+// it depends on d, and a cycle through it is reported once, as its own.  The watch ends
+// with endStandInWatch.
+func watchStandInReaders(c @Checker, d @ast.Decl) {
+	var b @DeclBatch = c.Batch
+	var w standInWatch
+	var i int = standInReadIdx(b, d)
+	if i >= 0 && !readerCycled(b, b.StandInReads[i].readers) {
+		var rs @declSet = b.StandInReads[i].readers
+		var ds @Scope = declScope(c)
+		for j := 0; j < rs.count(); j++ {
+			watchStandInReader(c, &w, ds, rs.at(j))
+		}
+		w.on = true
+		w.whole = true
+	}
+	b.RecheckWatch = w
+}
+
+// readerCycled reports whether a reader in rs is a variable whose type cycle is
+// reported (VarsCycled).
+func readerCycled(b @DeclBatch, rs @declSet) bool {
+	for i := 0; i < rs.count(); i++ {
+		if b.VarsCycled.has(rs.at(i)) {
+			return true
+		}
+	}
+	return false
+}
+
+// watchStandInReader adds the reader r, looked up in ds, to w when the read left it in
+// error: a method by its method, anything else by the symbol its name is bound to, and
+// a named type or an alias by its type too.
+func watchStandInReader(c @Checker, w *standInWatch, ds @Scope, r @ast.Decl) {
+	if isBlank(r.Name) {
+		return
+	}
+	if r.Recv != nil {
+		var m @types.Method = c.LookupMethodForDecl(r)
+		if m != nil && funcTypeInError(m.FuncType) {
+			w.methods = slices.Append[@types.Method](w.methods, m)
+		}
+		return
+	}
+	var sym @Symbol = ds.LookupLocal(r.Name)
+	if sym == nil || !readerInError(sym) {
+		return
+	}
+	w.syms = slices.Append[@Symbol](w.syms, sym)
+	var t @types.Type = sym.Type
+	if sym.Kind != types.SYM_TYPE || t == nil {
+		return
+	}
+	if t.Kind == types.TYP_NAMED || t.Kind == types.TYP_ALIAS {
+		w.named = slices.Append[@types.Type](w.named, t)
+	}
+}
+
+// readerInError reports whether sym, the symbol a reader's name is bound to, is in
+// error: a type or an alias holding the error type by value (holdsErrTypeByValue), a
+// variable of the error type, a constant without a value, or a function whose
+// signature holds the error type (funcTypeInError) -- not a declaration the read found
+// being resolved but did not leave so, such as a function whose result names a type
+// the read left in error.
+func readerInError(sym @Symbol) bool {
+	if sym.Kind == types.SYM_TYPE {
+		return holdsErrTypeByValue(sym.Type)
+	}
+	if sym.Kind == types.SYM_FUNC {
+		return funcTypeInError(sym.Type)
+	}
+	if sym.Kind == types.SYM_CONST && sym.HasCVal && sym.CStat == constval.POISONED {
+		return true
+	}
+	return isErrType(sym.Type)
+}
+
+// funcTypeInError reports whether the function type t is the error type or has the
+// error type among its parameters or results (sigHasErrType).
+func funcTypeInError(t @types.Type) bool {
+	return t != nil && (isErrType(t) || sigHasErrType(t.Params, t.Results))
+}
+
+// endStandInWatch ends the watch watchStandInReaders started and reports whether a
+// read of a reader made the variable's type depend on itself.
+func endStandInWatch(b @DeclBatch) bool {
+	var cycle bool = b.RecheckWatch.cycle
+	var none standInWatch
+	b.RecheckWatch = none
+	return cycle
+}
+
+// noteNeedingOperand counts an operand of an array length or a constant -- a type, or
+// `len`'s -- evaluated since m, whose value needs a reader the check of a deferred
+// variable done again watches for: t, its type (a `len` operand's head, which head
+// says), holds one where the layout the operand reads needs it, or the operand calls
+// one (operandNeedsReader).  An operand that reads a reader only where its value does
+// not need it -- behind a pointer, in a slice's element -- is not counted: a length it
+// is in left without a value is left so by something else, another declaration's
+// error, which is reported.  A name of a constant reads one directly (noteRecheckRead),
+// not through its operand.
+func noteNeedingOperand(c @Checker, m placeholderMark, t @types.Type, head bool) {
+	var b @DeclBatch = c.Batch
+	if b == nil || !operandNeedsReader(c, b, m, t, head) {
+		return
+	}
+	b.RecheckWatch.operands = b.RecheckWatch.operands + 1
+}
+
+// readerPoison reports whether an array length left without a value with nothing
+// reported since m, the length's mark, has an operand whose value needs a reader
+// (noteNeedingOperand), in the check of a deferred variable done again while its type
+// is found from what its initializer reads: the reader left the length so, not another
+// declaration's error, and the variable's type depends on itself (cycle).
+func readerPoison(b @DeclBatch, m placeholderMark) bool {
+	if !b.RecheckWatch.whole || b.RecheckWatch.operands == m.operands {
+		return false
+	}
+	b.RecheckWatch.cycle = true
+	return true
+}
+
+// reportUnpaidPoisons reports, for each deferred variable in vars -- whose check done
+// again reported nothing, an array length in it left without a value by what it took
+// as another declaration's error (a silent poison) -- that its type was needed while
+// the package's types were collected, when nothing has been reported since the
+// package's declarations began to be checked (start): no declaration reported that
+// error, which a read of a stand-in left.
+func reportUnpaidPoisons(c @Checker, vars *[]@ast.Decl, start checkMark) {
+	if len(vars) == 0 || checksSince(c, start) {
+		return
+	}
+	for i := 0; i < len(vars); i++ {
+		var saved declContext = enterPackageDecl(c, vars[i])
+		errVarNeededDuringCollection(c, vars[i])
+		leavePackageDecl(c, saved)
+	}
+}
+
+// noteRecheckRead notes a read of sym, the symbol a name is bound to, by the check of
+// a deferred variable done again when it is a reader watched for: the variable's type
+// needs it, while the type is found from what the initializer reads (standInWatch),
+// when the name reads it directly (readNeedsReader), and the reader depends on the
+// variable (spec decl.var.type-acyclic): its type cycle.  A function among the readers
+// is counted as called (calls).
+func noteRecheckRead(c @Checker, sym @Symbol) {
+	var b @DeclBatch = c.Batch
+	if b == nil || !b.RecheckWatch.on || sym == nil {
+		return
+	}
+	for i := 0; i < len(b.RecheckWatch.syms); i++ {
+		if same(b.RecheckWatch.syms[i], sym) {
+			if sym.Kind == types.SYM_FUNC {
+				b.RecheckWatch.calls = b.RecheckWatch.calls + 1
+			}
+			if readNeedsReader(sym) && b.RecheckWatch.whole {
+				b.RecheckWatch.cycle = true
+			}
+			return
+		}
+	}
+}
+
+// readNeedsReader reports whether a type found from what names sym needs the reader
+// sym is bound to (spec decl.var.type-acyclic): a variable's type, a constant's value
+// or the type an alias stands for -- not a named type, which such a type needs only
+// as an array length's operand, nor a function, whose result a call needs only as a
+// head.
+func readNeedsReader(sym @Symbol) bool {
+	if sym.Kind == types.SYM_TYPE {
+		return sym.Type != nil && sym.Type.Kind == types.TYP_ALIAS
+	}
+	return sym.Kind == types.SYM_VAR || sym.Kind == types.SYM_CONST
+}
+
+// noteRecheckMethod notes a selection of the method m by the check of a deferred
+// variable done again when it is a reader watched for, counted as called (calls): its
+// type needs one only in an array length it leaves without a value, as for a function
+// (noteRecheckRead).
+func noteRecheckMethod(c @Checker, m @types.Method) {
+	var b @DeclBatch = c.Batch
+	if b == nil || !b.RecheckWatch.on || m == nil {
+		return
+	}
+	for i := 0; i < len(b.RecheckWatch.methods); i++ {
+		if same(b.RecheckWatch.methods[i], m) {
+			b.RecheckWatch.calls = b.RecheckWatch.calls + 1
+			return
+		}
+	}
+}

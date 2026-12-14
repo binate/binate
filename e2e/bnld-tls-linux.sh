@@ -23,6 +23,11 @@
 # on aarch64; bnld rewrites them as GNU ld does but for the block's aligned start, 32 past the
 # thread pointer here (e aligned to 32; GNU ld adds 16 whatever the alignment), and tlsldcheck.c's
 # check() compares what they reach with a's and e's addresses (11 .. 13 when one differs).
+# Another reaches a and e, and tlsgdcheck.c's own m, by GNU as's general-dynamic sequences (small
+# -- GCC's -mtls-dialect=trad code -- and tiny, and the MOVW form for m), which bnld rewrites as GNU
+# ld does: into local-exec for the program's own variables and, linked with libtlsdefs.so, into
+# loads of a's and e's GOT slots; tlsgdcheck.c's check() compares what they reach with the
+# variables' addresses (14 .. 16 when one differs).
 # An arm32 link must load at 0x10000, lld's and GNU ld's arm32 base, and its e_flags say EABI 5,
 # hard-float.
 #   * static  — a freestanding program: rt.c finds the PT_TLS header through the auxiliary
@@ -131,6 +136,22 @@ int check(void) {
     if (ld_a() != &a || *ld_a() != 42) return 11;
     if (ld_e() != &e) return 12;
     if (ld_base_e() != &e) return 13;
+    return 0;
+}
+EOF
+cat > "$TMP/tlsgdcheck.c" <<'EOF'
+extern __thread int a;
+extern __thread int e;
+__thread int m = 77;
+int *gd_a(void);
+int *gd_e(void);
+int *gd_m(void);
+
+/* 0 when the general-dynamic sequences reach a, e and m where initial- and local-exec do. */
+int check(void) {
+    if (gd_a() != &a || *gd_a() != 42) return 14;
+    if (gd_e() != &e) return 15;
+    if (gd_m() != &m || *gd_m() != 77) return 16;
     return 0;
 }
 EOF
@@ -336,7 +357,8 @@ run_check() {
     fi
     if [ "$_code" != 42 ]; then
         echo "FAIL: $1 exited $_code, not 42 (1: an initial value, 2: alignment, 3: a write," \
-                "10: no PT_TLS, 11 .. 13: a local-dynamic address)" >&2
+                "10: no PT_TLS, 11 .. 13: a local-dynamic address, 14 .. 16: a general-dynamic" \
+                "one)" >&2
         exit 1
     fi
     echo "PASS: $1 runs (its thread-local variables start right, aligned, and keep writes)"
@@ -486,6 +508,7 @@ cc_obj aarch64-linux-gnu tlsusetiny -mcmodel=tiny
 cc_obj aarch64-linux-gnu tlsusepic -fPIC
 cc_obj aarch64-linux-gnu tlspic -fPIC -fvisibility=hidden
 cc_obj aarch64-linux-gnu tlsldcheck
+cc_obj aarch64-linux-gnu tlsgdcheck
 cc_obj aarch64-linux-gnu rt
 asm_obj linux-aarch64 start_a64 <<'EOF'
 .section text
@@ -552,6 +575,36 @@ ld_base_e:
 	ldp x29, x30, [sp], #16
 	ret
 EOF
+asm_obj linux-aarch64 tlsgd_a64 <<'EOF'
+.section text
+.global gd_a
+.global gd_e
+.global gd_m
+gd_a:
+	stp x29, x30, [sp, #-16]!
+	adrp x0, :tlsgd:a
+	add x0, x0, :tlsgd_lo12:a
+	bl __tls_get_addr
+	nop
+	ldp x29, x30, [sp], #16
+	ret
+gd_e:
+	stp x29, x30, [sp, #-16]!
+	adr x0, :tlsgd:e
+	bl __tls_get_addr
+	nop
+	ldp x29, x30, [sp], #16
+	ret
+gd_m:
+	stp x29, x30, [sp, #-16]!
+	movz x0, :tlsgd_g1:m
+	movk x0, :tlsgd_g0_nc:m
+	add x0, x0, x1
+	bl __tls_get_addr
+	nop
+	ldp x29, x30, [sp], #16
+	ret
+EOF
 link_exe tls_static_a64 -target linux-aarch64 "$TMP/start_a64.o" "$TMP/rt-aarch64-linux-gnu.o" \
         "$TMP/tls-aarch64-linux-gnu.o"
 echo "PASS: tls_static_a64 links to a static aarch64 ELF with a PT_TLS header"
@@ -571,6 +624,9 @@ echo "PASS: tlsdeschid_static_a64 (TLS descriptors of hidden variables) links (a
 link_exe tlsld_static_a64 -target linux-aarch64 "$TMP/start_a64.o" "$TMP/rt-aarch64-linux-gnu.o" \
         "$TMP/tlsldcheck-aarch64-linux-gnu.o" "$TMP/tlsld_a64.o" "$TMP/tlsdefs-aarch64-linux-gnu.o"
 echo "PASS: tlsld_static_a64 (GNU as's local-dynamic sequences) links to a static aarch64 ELF"
+link_exe tlsgd_static_a64 -target linux-aarch64 "$TMP/start_a64.o" "$TMP/rt-aarch64-linux-gnu.o" \
+        "$TMP/tlsgdcheck-aarch64-linux-gnu.o" "$TMP/tlsgd_a64.o" "$TMP/tlsdefs-aarch64-linux-gnu.o"
+echo "PASS: tlsgd_static_a64 (GNU as's general-dynamic sequences) links to a static aarch64 ELF"
 can_run aarch64 linux/arm64 /lib/ld-linux-aarch64.so.1
 run_check tls_static_a64 linux/arm64
 run_check tlsie_static_a64 linux/arm64
@@ -578,6 +634,7 @@ run_check tlsietiny_static_a64 linux/arm64
 run_check tlsdesc_static_a64 linux/arm64
 run_check tlsdeschid_static_a64 linux/arm64
 run_check tlsld_static_a64 linux/arm64
+run_check tlsgd_static_a64 linux/arm64
 if SYSROOT="$(linux_libc_sysroot aarch64 "$TMP/sysroot_a64")"; then
     link_exe tls_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" "$TMP/dynstart_a64.o" \
             "$TMP/tls-aarch64-linux-gnu.o"
@@ -601,6 +658,11 @@ if SYSROOT="$(linux_libc_sysroot aarch64 "$TMP/sysroot_a64")"; then
             "$TMP/dynstart_a64.o" "$TMP/tlspic-aarch64-linux-gnu.o"
     echo "PASS: tlsdeschid_dyn_a64 (TLS descriptors of hidden variables) links (aarch64)"
     run_check tlsdeschid_dyn_a64 linux/arm64
+    link_exe tlsgd_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" \
+            "$TMP/dynstart_a64.o" "$TMP/tlsgdcheck-aarch64-linux-gnu.o" "$TMP/tlsgd_a64.o" \
+            "$TMP/tlsdefs-aarch64-linux-gnu.o"
+    echo "PASS: tlsgd_dyn_a64 (GNU as's general-dynamic sequences) links to a dynamic aarch64 ELF"
+    run_check tlsgd_dyn_a64 linux/arm64
     if so_lib aarch64-linux-gnu lib_a64; then
         link_lib_exe tlslib_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" \
                 -L "$TMP/lib_a64" -ltlsdefs "$TMP/dynstart_a64.o" "$TMP/tlsuse-aarch64-linux-gnu.o"
@@ -616,6 +678,12 @@ if SYSROOT="$(linux_libc_sysroot aarch64 "$TMP/sysroot_a64")"; then
                 "$TMP/tlsusepic-aarch64-linux-gnu.o"
         echo "PASS: tlsdesclib_dyn_a64 (TLS descriptors of a library's variables) links (aarch64)"
         run_check tlsdesclib_dyn_a64 linux/arm64 lib_a64
+        # tlsgdcheck.c's own m gives this one thread-local storage of its own, beside the library's.
+        link_exe tlsgdlib_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" \
+                -L "$TMP/lib_a64" -ltlsdefs "$TMP/dynstart_a64.o" \
+                "$TMP/tlsgdcheck-aarch64-linux-gnu.o" "$TMP/tlsgd_a64.o"
+        echo "PASS: tlsgdlib_dyn_a64 (general-dynamic of a library's variables) links (aarch64)"
+        run_check tlsgdlib_dyn_a64 linux/arm64 lib_a64
     else
         echo "SKIP: tlslib_dyn_a64 needs ld.lld to build libtlsdefs.so"
     fi

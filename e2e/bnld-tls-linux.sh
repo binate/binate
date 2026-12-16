@@ -40,7 +40,12 @@
 # it is passed a module other than 1).  And a bnas object reaches a and e by GCC's local-dynamic
 # sequences (TLSLDM, then TLSLDO), ld_base_e's pair named by e, the others' by a -- one pair, which
 # bnld fills with module 1 and offset 0 -- and tlsldcheck.c's check() compares what they reach
-# with a's and e's addresses (11 .. 13).
+# with a's and e's addresses (11 .. 13).  And a bnas object reaches a and e, and a variable of its
+# own, by GCC's TLS descriptor calls (`bl x(tlscall)`, and a BLX) and GNU as's open-coded one
+# (`.tlsdescseq`), and a Thumb object, which clang assembles (bnas writes no Thumb), by Thumb
+# calls; lld links none of them, and bnld rewrites them all into local-exec, as GNU ld does a local
+# symbol's; tlsdesc32check.c's check() compares what they reach with the variables' addresses
+# (21 .. 25 when one differs).
 # An arm32 link must load at 0x10000, lld's and GNU ld's arm32 base, and its e_flags say EABI 5,
 # hard-float.
 #   * static  — a freestanding program: rt.c finds the PT_TLS header through the auxiliary
@@ -184,6 +189,24 @@ int check(void) {
     if (dl_e() != &e) return 18;
     if (dt_n() != &n || *dt_n() != 88) return 19;
     if (dl_n() != &n) return 20;
+    return 0;
+}
+EOF
+cat > "$TMP/tlsdesc32check.c" <<'EOF'
+extern __thread int a;
+extern __thread int e;
+int *dd_a(void);
+int *ds_e(void);
+int *dd_m(void);
+int *dt_a(void);
+int *dt_e(void);
+/* 0 when the arm32 descriptor calls reach a, e and their object's own m (77). */
+int check(void) {
+    if (dd_a() != &a || *dd_a() != 42) return 21;
+    if (ds_e() != &e) return 22;
+    if (*dd_m() != 77) return 23;
+    if (dt_a() != &a) return 24;
+    if (dt_e() != &e) return 25;
     return 0;
 }
 EOF
@@ -408,7 +431,7 @@ run_check() {
         echo "FAIL: $1 exited $_code, not 42 (1: an initial value, 2: alignment, 3: a write," \
                 "9: a module index other than 1, 10: no PT_TLS, 11 .. 13: a local-dynamic" \
                 "address, 14 .. 16: a general-dynamic one, 17 .. 20: a tiny- or large-model" \
-                "descriptor one)" >&2
+                "descriptor one, 21 .. 25: an arm32 descriptor one)" >&2
         exit 1
     fi
     echo "PASS: $1 runs (its thread-local variables start right, aligned, and keep writes)"
@@ -827,6 +850,7 @@ cc_obj armv7a-linux-gnueabihf tlsuse
 cc_obj armv7a-linux-gnueabihf tlsusepic -fPIC
 cc_obj armv7a-linux-gnueabihf tlspic -fPIC -fvisibility=hidden
 cc_obj armv7a-linux-gnueabihf tlsldcheck
+cc_obj armv7a-linux-gnueabihf tlsdesc32check
 cc_obj armv7a-linux-gnueabihf rt
 asm_obj linux-arm32 start_arm32 <<'EOF'
 .section text
@@ -904,8 +928,86 @@ link_exe tlsld_static_arm32 -target linux-arm32 "$TMP/start_arm32.o" \
         "$TMP/rt-armv7a-linux-gnueabihf.o" "$TMP/tlsldcheck-armv7a-linux-gnueabihf.o" \
         "$TMP/tlsld_arm32.o" "$TMP/tlsdefs-armv7a-linux-gnueabihf.o"
 echo "PASS: tlsld_static_arm32 (local-dynamic's one GOT pair) links to a static arm32 ELF"
+# GCC's TLS descriptor calls (a pool word, then `bl x(tlscall)`; m's by BLX) and GNU as's
+# open-coded call, each then adding the thread pointer to the offset left in r0.
+asm_obj linux-arm32 tlsdesc_arm32 <<'EOF'
+.section text
+.global dd_a
+.global ds_e
+.global dd_m
+dd_a:
+	push {r4, lr}
+	ldr r0, Lda
+Lca:	bl a(TLSCALL)
+	mrc p15, 0, r1, c13, c0, 3
+	add r0, r1, r0
+	pop {r4, pc}
+ds_e:
+	push {r4, lr}
+	ldr r1, Lde
+	.tlsdescseq e
+Lse:	add r0, pc, r1
+	.tlsdescseq e
+	ldr r2, [r0, #4]
+	.tlsdescseq e
+	blx r2
+	mrc p15, 0, r1, c13, c0, 3
+	add r0, r1, r0
+	pop {r4, pc}
+dd_m:
+	push {r4, lr}
+	ldr r0, Ldm
+Lcm:	blx m(TLSCALL)
+	mrc p15, 0, r1, c13, c0, 3
+	add r0, r1, r0
+	pop {r4, pc}
+Lda: .uint32 a(TLSDESC) + (. - Lca)
+Lde: .uint32 e(TLSDESC) + (. - Lse)
+Ldm: .uint32 m(TLSDESC) + (. - Lcm)
+.section tdata
+.p2align 2
+m: .uint32 77
+EOF
+# The same calls in Thumb code, which bnas does not write: clang assembles it.
+cat > "$TMP/tlsdesct_arm32.s" <<'EOF'
+	.syntax unified
+	.thumb
+	.text
+	.global dt_a
+	.global dt_e
+	.thumb_func
+dt_a:
+	push {r4, lr}
+	ldr r0, 1f
+2:	bl a(tlscall)
+	mrc p15, 0, r1, c13, c0, 3
+	add r0, r1
+	pop {r4, pc}
+	.p2align 2
+1:	.word a(tlsdesc) + (. - 2b) + 1
+	.thumb_func
+dt_e:
+	push {r4, lr}
+	ldr r0, 3f
+4:	bl e(tlscall)
+	mrc p15, 0, r1, c13, c0, 3
+	add r0, r1
+	pop {r4, pc}
+	.p2align 2
+3:	.word e(tlsdesc) + (. - 4b) + 1
+EOF
+if ! clang -c -target armv7a-linux-gnueabihf -o "$TMP/tlsdesct_arm32.o" "$TMP/tlsdesct_arm32.s" \
+        > "$TMP/tlsdesct_arm32.asm.log" 2>&1; then
+    echo "FAIL: clang could not assemble tlsdesct_arm32.s" >&2
+    cat "$TMP/tlsdesct_arm32.asm.log" >&2
+    exit 1
+fi
+link_exe tlsdesc_static_arm32 -target linux-arm32 "$TMP/start_arm32.o" \
+        "$TMP/rt-armv7a-linux-gnueabihf.o" "$TMP/tlsdesc32check-armv7a-linux-gnueabihf.o" \
+        "$TMP/tlsdesc_arm32.o" "$TMP/tlsdesct_arm32.o" "$TMP/tlsdefs-armv7a-linux-gnueabihf.o"
+echo "PASS: tlsdesc_static_arm32 (Arm and Thumb TLS descriptors) links to a static arm32 ELF"
 for _n in tls_static_arm32 tlsie_static_arm32 tlsgd_static_arm32 tlspic_static_arm32 \
-        tlsld_static_arm32; do
+        tlsld_static_arm32 tlsdesc_static_arm32; do
     _ef="$(od -An -tx4 -j36 -N4 "$TMP/$_n" | tr -d ' ')"
     if [ "$_ef" != 05000400 ]; then
         echo "FAIL: $_n's e_flags are $_ef, not 05000400 (EABI 5, hard-float)" >&2
@@ -924,4 +1026,5 @@ run_check tlsie_static_arm32 linux/arm/v7
 run_check tlsgd_static_arm32 linux/arm/v7
 run_check tlspic_static_arm32 linux/arm/v7
 run_check tlsld_static_arm32 linux/arm/v7
+run_check tlsdesc_static_arm32 linux/arm/v7
 exit 0

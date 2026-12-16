@@ -1,0 +1,283 @@
+package "pkg/binate/link"
+
+import "pkg/binate/buf"
+import "pkg/builtins/testing"
+import "pkg/std/os"
+
+// arm32's TLS descriptor sequences (tls_desc_arm32.bn).  (fail is in parse_elf_test.bn,
+// testTmpDir in link_test.bn, tlsObjects / tlsLinkObjs / tlsLinkFails / outSecIndex in
+// relocate_tls_test.bn, tlsHas in parse_tls_test.bn, mkReloc in builder_emit_test.bn.)
+
+// tlsDescArmSrc reaches the local m (at .tdata's start) by GCC's call -- a pool word, then
+// `bl m(tlscall)` at 4 -- and the global g (8 past .tbss's start) by GNU as's open-coded call at
+// 0xc .. 0x14 and by a BLX at 0x1c; its pool words are at 0x24, 0x28 and 0x2c.
+var tlsDescArmSrc *[]readonly char = ".section text\n.global _start\n_start:\nldr r0, Lm\n"
+		"Lcm: bl m(TLSCALL)\nldr r1, Lg\n.tlsdescseq g\nLsg: add r0, pc, r1\n.tlsdescseq g\n"
+		"ldr r2, [r0, #4]\n.tlsdescseq g\nblx r2\nldr r0, Lg2\nLcg: blx g(TLSCALL)\nbx lr\n"
+		"Lm: .uint32 m(TLSDESC) + (. - Lcm)\nLg: .uint32 g(TLSDESC) + (. - Lsg)\n"
+		"Lg2: .uint32 g(TLSDESC) + (. - Lcg)\n.global g\n.section tdata\n.p2align 2\nm: .uint32 7\n"
+		".section tbss\n.p2align 2\n.zero 8\ng: .zero 4\n"
+
+// Every arm32 descriptor sequence becomes GNU ld's local-exec form, the program's own symbol's,
+// local or global: each pool word its symbol's offset from the thread pointer, a call (BL or BLX)
+// `mov r0, r0`, the open-coded call's `add r0, pc, r1` `mov r0, r1` and its LDR and BLX
+// `mov r0, r0`; the loads of the pool words stay.
+func TestRelaxArm32TlsDesc() testing.TestResult {
+	var dir @[]char = testTmpDir()
+	if len(dir) == 0 { return fail("cannot create a temporary directory") }
+	defer { os.RemoveAll(dir) }
+	objs, err := tlsObjects(dir, "arm32", @[]@[]char{buf.CopyStr(tlsDescArmSrc)})
+	if len(err) != 0 { return fail(buf.Concat("assemble: ", err)) }
+	lr, lerr := tlsLinkObjs(objs, EM_ARM)
+	if len(lerr) != 0 { return fail(buf.Concat("link: ", lerr)) }
+	var ti int = outSecIndex(lr, ".text")
+	var td int = outSecIndex(lr, ".tdata")
+	var tb int = outSecIndex(lr, ".tbss")
+	if ti < 0 || td < 0 || tb < 0 { return fail("no .text, .tdata or .tbss") }
+	var tt tlsTemplate = tlsTemplateOf(lr.Sections)
+	var tpM int64 = tpOffset(EM_ARM, tt, lr.Sections[td].Addr)
+	var tpG int64 = tpOffset(EM_ARM, tt, lr.Sections[tb].Addr + 8)
+	// bnlint:allow managed-to-raw-assign - live local, read-only borrow
+	var text *[]readonly uint8 = lr.Sections[ti].Data
+	var offs @[]int = @[]int{4, 0xc, 0x10, 0x14, 0x1c, 0x24, 0x28, 0x2c}
+	var want @[]int64 = @[]int64{0xe1a00000, 0xe1a00001, 0xe1a00000, 0xe1a00000, 0xe1a00000, tpM, tpG,
+			tpG}
+	for i := 0; i < len(offs); i++ {
+		if u32(text, offs[i]) != want[i] {
+			return fail("a call, an open-coded call's instruction or a pool word is not local-exec's")
+		}
+	}
+	if u32(text, 0) != 0xe59f001c || u32(text, 0x20) != 0xe12fff1e {
+		return fail("a pool word's load or the return changed")
+	}
+	return ""
+}
+
+// armDescLinkWith links tlsDescArmSrc, assembled under dir, with the word at byte at of its text
+// replaced by insn, and returns the link's error.
+func armDescLinkWith(dir *[]readonly char, at int, insn int64) @[]readonly char {
+	objs, err := tlsObjects(dir, "arm32", @[]@[]char{buf.CopyStr(tlsDescArmSrc)})
+	if len(err) != 0 { return buf.Concat("assemble: ", err) }
+	writeU32(objs[0].Sections[objs[0].Relocs[0].SecIndex].Data, at, insn)
+	_, lerr := tlsLinkObjs(objs, EM_ARM)
+	return lerr
+}
+
+// tlsDescThumbSrc holds Thumb halfwords -- a pool word's load at 0, a BL at 2, an open-coded
+// call's `add r0, pc` / `ldr r1, [r0, #4]` / `blx r1` at 6 .. 0xa, filler -- then x's pool word
+// at 0x10 and an Arm `bl x(tlscall)` at 0x14, which makes the sequence whole when it is read.
+var tlsDescThumbSrc *[]readonly char = ".section text\n.global _start\n_start:\n"
+		".uint16 0x4803, 0xf000, 0xf800, 0x4478, 0x6841, 0x4788, 0xbf00, 0xbf00\n"
+		".uint32 x(TLSDESC)\nbl x(TLSCALL)\n.section tbss\nx: .zero 4\n"
+
+// thumbDescObjects assembles tlsDescThumbSrc under dir, with the halfword at byte at (when at is
+// not -1) replaced by half, and marks its Thumb instructions as bnas cannot: a THM_TLS_CALL at
+// callAt and THM_TLS_DESCSEQ16s at 6, 8 and blxAt, against x, beside its pool word's TLS_GOTDESC
+// (in place of the Arm call's TLS_CALL).  Returns the objects or an error.
+func thumbDescObjects(dir *[]readonly char, at int, half int, callAt int,
+		blxAt int) (@[]@InputObject, @[]readonly char) {
+	objs, err := tlsObjects(dir, "arm32", @[]@[]char{buf.CopyStr(tlsDescThumbSrc)})
+	if len(err) != 0 { return objs, err }
+	var obj @InputObject = objs[0]
+	if len(obj.Relocs) != 2 || obj.Relocs[0].Kind != R_ARM_TLS_GOTDESC {
+		return objs, "the relocations are not the pool word's TLS_GOTDESC and the Arm call's"
+	}
+	var rel InputReloc = obj.Relocs[0]
+	if at != -1 { writeHalf(obj.Sections[rel.SecIndex].Data, at, half) }
+	var rels @[]InputReloc = make_slice(InputReloc, 5)
+	rels[0] = rel
+	rels[1] = mkReloc(rel.SecIndex, cast(uint, callAt), rel.SymIndex, R_ARM_THM_TLS_CALL, 0)
+	var seqAt @[]int = @[]int{6, 8, blxAt}
+	for i := 0; i < 3; i++ {
+		rels[2 + i] = mkReloc(rel.SecIndex, cast(uint, seqAt[i]), rel.SymIndex, R_ARM_THM_TLS_DESCSEQ16,
+				0)
+	}
+	obj.Relocs = rels
+	return objs, ""
+}
+
+// A Thumb descriptor call becomes GNU ld's `nop.w` when an input's build attributes say Thumb-2
+// -- its own or another's -- else its two NOP hints when an input's architecture has the hint,
+// else two `mov r8, r8` (where the hint is undefined); the open-coded call's `add r0, pc`,
+// `ldr r1, [r0, #4]` and `blx r1` each `mov r8, r8`.
+func TestRelaxArm32TlsDescThumb() testing.TestResult {
+	var dir @[]char = testTmpDir()
+	if len(dir) == 0 { return fail("cannot create a temporary directory") }
+	defer { os.RemoveAll(dir) }
+	var nops @[]int = @[]int{0xf3af, 0x8000, 0xbf00, 0xbf00, 0x46c0, 0x46c0, 0xf3af, 0x8000}
+	for k := 0; k < 4; k++ {
+		objs, err := thumbDescObjects(dir, -1, 0, 2, 0xa)
+		if len(err) != 0 { return fail(buf.Concat("Thumb objects: ", err)) }
+		objs[0].ArmThumb2 = k == 0
+		objs[0].ArmNopHint = k == 1
+		if k == 3 {
+			more, merr := tlsObjects(dir, "arm32", @[]@[]char{buf.CopyStr(".section text\nnop\n")})
+			if len(merr) != 0 { return fail(buf.Concat("assemble: ", merr)) }
+			more[0].ArmThumb2 = true
+			var both @[]@InputObject = make_slice(@InputObject, 2)
+			both[0] = objs[0]
+			both[1] = more[0]
+			objs = both
+		}
+		lr, lerr := tlsLinkObjs(objs, EM_ARM)
+		if len(lerr) != 0 { return fail(buf.Concat("link: ", lerr)) }
+		var ti int = outSecIndex(lr, ".text")
+		if ti < 0 { return fail("no .text") }
+		// bnlint:allow managed-to-raw-assign - live local, read-only borrow
+		var text *[]readonly uint8 = lr.Sections[ti].Data
+		if u16(text, 2) != nops[2 * k] || u16(text, 4) != nops[2 * k + 1] {
+			return fail("the Thumb call is not nop.w, two NOP hints or two `mov r8, r8` as it should be")
+		}
+		if u16(text, 6) != 0x46c0 || u16(text, 8) != 0x46c0 || u16(text, 0xa) != 0x46c0 ||
+				u16(text, 0) != 0x4803 || u16(text, 0xc) != 0xbf00 {
+			return fail("the open-coded call is not three `mov r8, r8`, or another halfword changed")
+		}
+	}
+	return ""
+}
+
+// An open-coded call's instruction other than GNU ld takes is an error, as in GNU ld, and so is
+// its ADD when it does not write r0, and a call that is no BL or BLX, where GNU ld overwrites
+// whatever is there: an Arm call that is a conditional BL; an Arm open-coded call's `add r1, pc,
+// r1`, SUB or `ldr r2, [r0, #8]`; a Thumb call whose first or second halfword is no BL's or BLX's;
+// a Thumb open-coded call's `add r1, pc` or 32-bit LDR.  Other registers in the LDR and BLX are
+// taken, in both instruction sets, as are a Thumb BLX call and a Thumb open-coded call's BLX in
+// its section's last 2 bytes, while a Thumb call there is out of range.
+func TestArm32TlsDescShapes() testing.TestResult {
+	var dir @[]char = testTmpDir()
+	if len(dir) == 0 { return fail("cannot create a temporary directory") }
+	defer { os.RemoveAll(dir) }
+	var call *[]readonly char = "a TLS descriptor call other than a BL or BLX"
+	var seq *[]readonly char = "an open-coded TLS descriptor call's instruction other than an ADD of "
+			"the PC into r0, `ldr rM, [rN, #4]` or `blx rM`"
+	var armAt @[]int = @[]int{4, 0xc, 0xc, 0x10, 0x10, 0x14}
+	var armInsn @[]int64 = @[]int64{0x1b000000, 0xe08f1001, 0xe0400000, 0xe5902008, 0xe5953004,
+			0xe12fff37}
+	var armWant @[]*[]readonly char = @[]*[]readonly char{call, seq, seq, seq, "", ""}
+	for i := 0; i < len(armAt); i++ {
+		var e @[]readonly char = armDescLinkWith(dir, armAt[i], armInsn[i])
+		if (len(armWant[i]) == 0) != (len(e) == 0) || !tlsHas(e, armWant[i]) {
+			return fail(buf.Concat("an Arm descriptor instruction's shape: ", e))
+		}
+	}
+	var thumbAt @[]int = @[]int{2, 4, 4, 6, 8, 8, 0xa, 0x16}
+	var thumbHalf @[]int = @[]int{0x4478, 0x4478, 0xe800, 0x4479, 0xf8d0, 0x6851, 0x4798, 0x4788}
+	var thumbBlx @[]int = @[]int{0xa, 0xa, 0xa, 0xa, 0xa, 0xa, 0xa, 0x16}
+	var thumbWant @[]*[]readonly char = @[]*[]readonly char{call, call, "", seq, seq, "", "", ""}
+	for i := 0; i < len(thumbAt); i++ {
+		objs, err := thumbDescObjects(dir, thumbAt[i], thumbHalf[i], 2, thumbBlx[i])
+		if len(err) != 0 { return fail(buf.Concat("Thumb objects: ", err)) }
+		_, e := tlsLinkObjs(objs, EM_ARM)
+		if (len(thumbWant[i]) == 0) != (len(e) == 0) || !tlsHas(e, thumbWant[i]) {
+			return fail(buf.Concat("a Thumb descriptor instruction's shape: ", e))
+		}
+	}
+	objs, err := thumbDescObjects(dir, -1, 0, 0x16, 0xa)
+	if len(err) != 0 { return fail(buf.Concat("Thumb objects: ", err)) }
+	_, e := tlsLinkObjs(objs, EM_ARM)
+	if !tlsHas(e, "relocation offset out of range in ") {
+		return fail(buf.Concat("a Thumb call in its section's last 2 bytes: ", e))
+	}
+	return ""
+}
+
+// An arm32 object whose descriptor relocations cannot form whole sequences is rejected when it is
+// read: a pool word with no call, a call with no pool word, an open-coded call with no pool word,
+// an open-coded call with only its ADD marked or only its BLX; a pool word with a call of either
+// form passes.  An open-coded call's instruction of another shape is left to the link, which
+// names it.
+func TestTlsDescSequencesArm32() testing.TestResult {
+	var dir @[]char = testTmpDir()
+	if len(dir) == 0 { return fail("cannot create a temporary directory") }
+	defer { os.RemoveAll(dir) }
+	var noCall *[]readonly char = "a TLS descriptor sequence without its R_ARM_TLS_CALL (type 91) "
+			"reaches x"
+	var noWord *[]readonly char = "a TLS descriptor sequence without its R_ARM_TLS_GOTDESC (type 90) "
+			"reaches x"
+	var open *[]readonly char = ".tlsdescseq x\nadd r0, pc, r1\n.tlsdescseq x\nldr r2, [r0, #4]\n"
+			".tlsdescseq x\nblx r2\n"
+	var srcs @[]@[]char = @[]@[]char{buf.CopyStr("bx lr\n.uint32 x(TLSDESC)\n"),
+			buf.CopyStr("bl x(TLSCALL)\n"), buf.CopyStr(open),
+			buf.CopyStr("blx x(TLSCALL)\n.uint32 x(TLSDESC)\n"), buf.Concat(open, ".uint32 x(TLSDESC)\n"),
+			buf.CopyStr(".tlsdescseq x\nadd r0, pc, r1\nldr r2, [r0, #4]\nblx r2\n.uint32 x(TLSDESC)\n"),
+			buf.CopyStr("add r0, pc, r1\nldr r2, [r0, #4]\n.tlsdescseq x\nblx r2\n.uint32 x(TLSDESC)\n")}
+	var wants @[]*[]readonly char = @[]*[]readonly char{noCall, noWord, noWord, "", "",
+			"without its LDR's R_ARM_TLS_DESCSEQ (type 92) reaches x",
+			"without its ADD's R_ARM_TLS_DESCSEQ (type 92) reaches x"}
+	for i := 0; i < len(srcs); i++ {
+		objs, err := tlsObjects(dir, "arm32", @[]@[]char{buf.Concat(buf.Concat(
+				".section text\n.global _start\n_start:\n", srcs[i]), ".section tbss\nx: .zero 4\n")})
+		if (len(wants[i]) == 0) != (len(err) == 0) || !tlsHas(err, wants[i]) {
+			return fail(buf.Concat("an arm32 descriptor sequence's parts: ", err))
+		}
+		if len(err) == 0 && len(tlsDescSequences(objs[0])) != 0 {
+			return fail("a whole arm32 sequence is rejected")
+		}
+	}
+	objs, err := tlsObjects(dir, "arm32", @[]@[]char{buf.CopyStr(".section text\n.global _start\n"
+			"_start:\n.tlsdescseq x\nsub r0, r0, r0\n.uint32 x(TLSDESC)\n.section tbss\nx: .zero 4\n")})
+	if len(err) != 0 { return fail(buf.Concat("an open-coded call's SUB, when read: ", err)) }
+	_, lerr := tlsLinkObjs(objs, EM_ARM)
+	if !tlsHas(lerr, "an open-coded TLS descriptor call's instruction other than") {
+		return fail(buf.Concat("an open-coded call's SUB, when linked: ", lerr))
+	}
+	return ""
+}
+
+// A symbol with an open-coded call's 32-bit Thumb instruction (THM_TLS_DESCSEQ32), which bnld does
+// not link, as GNU ld does not, is left to the link, which names that kind, not a part its
+// sequence seems to lack.  (bnas writes no THM_TLS_DESCSEQ32, so the test gives a whole sequence's
+// call that kind after reading it.)
+func TestRelocateArm32TlsDescSeq32Unlinked() testing.TestResult {
+	var dir @[]char = testTmpDir()
+	if len(dir) == 0 { return fail("cannot create a temporary directory") }
+	defer { os.RemoveAll(dir) }
+	objs, err := tlsObjects(dir, "arm32", @[]@[]char{buf.CopyStr(".section text\n.global _start\n"
+			"_start:\nbl x(TLSCALL)\n.uint32 x(TLSDESC)\n.section tbss\nx: .zero 4\n")})
+	if len(err) != 0 { return fail(buf.Concat("assemble: ", err)) }
+	var obj @InputObject = objs[0]
+	if len(obj.Relocs) != 2 || obj.Relocs[0].Kind != R_ARM_TLS_CALL {
+		return fail("the relocations are not the call's, then the pool word's")
+	}
+	obj.Relocs[0].Kind = R_ARM_THM_TLS_DESCSEQ32
+	var se @[]readonly char = tlsDescSequences(obj)
+	if len(se) != 0 { return fail(buf.Concat("x with a THM_TLS_DESCSEQ32: ", se)) }
+	_, lerr := tlsLinkObjs(objs, EM_ARM)
+	if !tlsHas(lerr, "general- and local-dynamic and TLS descriptor ones but THM_TLS_DESCSEQ32) "
+			"(type 130) reaches x") {
+		return fail(buf.Concat("a THM_TLS_DESCSEQ32: ", lerr))
+	}
+	return ""
+}
+
+// arm32TlsDescPart reads no byte it does not have: an open-coded call's relocation in a section the
+// reader dropped marks nothing, so the sequence beside it lacks that instruction, and one past its
+// section's end, Arm or Thumb, leaves its symbol to the link, which names it.
+func TestArm32TlsDescPartBounds() testing.TestResult {
+	var dir @[]char = testTmpDir()
+	if len(dir) == 0 { return fail("cannot create a temporary directory") }
+	defer { os.RemoveAll(dir) }
+	objs, err := tlsObjects(dir, "arm32", @[]@[]char{buf.CopyStr(".section text\n.global _start\n"
+			"_start:\nldr r1, L\n.tlsdescseq x\nLa: add r0, pc, r1\n.tlsdescseq x\nldr r2, [r0, #4]\n"
+			".tlsdescseq x\nblx r2\nL: .uint32 x(TLSDESC) + (. - La)\n.section tbss\nx: .zero 4\n")})
+	if len(err) != 0 { return fail(buf.Concat("assemble: ", err)) }
+	var obj @InputObject = objs[0]
+	if len(obj.Relocs) != 4 || obj.Relocs[0].Kind != R_ARM_TLS_DESCSEQ || obj.Relocs[0].Offset != 4 {
+		return fail("the first relocation is not the ADD's TLS_DESCSEQ")
+	}
+	obj.Relocs[0].SecIndex = -1
+	if !tlsHas(tlsDescSequences(obj), "without its ADD's R_ARM_TLS_DESCSEQ (type 92) reaches x") {
+		return fail("an open-coded call's ADD in a dropped section counted")
+	}
+	obj.Relocs[0].SecIndex = obj.Relocs[1].SecIndex
+	obj.Relocs[0].Offset = cast(uint, len(obj.Sections[obj.Relocs[1].SecIndex].Data) - 2)
+	if len(tlsDescSequences(obj)) != 0 {
+		return fail("an Arm open-coded call's ADD past its section's end is not left to the link")
+	}
+	thumb, terr := thumbDescObjects(dir, -1, 0, 2, 0x17)
+	if len(terr) != 0 { return fail(buf.Concat("Thumb objects: ", terr)) }
+	if len(tlsDescSequences(thumb[0])) != 0 {
+		return fail("a Thumb open-coded call's BLX past its section's end is not left to the link")
+	}
+	return ""
+}

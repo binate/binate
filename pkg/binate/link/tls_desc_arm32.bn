@@ -1,0 +1,224 @@
+package "pkg/binate/link"
+
+import "pkg/binate/buf"
+
+// arm32's TLS descriptor sequences: GCC's -mtls-dialect=gnu2 code -- a pool word x(tlsdesc), the
+// descriptor's address PC-relatively (TLS_GOTDESC), loaded into r0, then a call of its resolver,
+// `bl x(tlscall)` (TLS_CALL; Thumb's THM_TLS_CALL) -- or GNU as's open-coded call, `add r0, pc,
+// rN` / `ldr rM, [r0, #4]` / `blx rM`, each marked `.tlsdescseq x` (TLS_DESCSEQ; THM_TLS_DESCSEQ16
+// on a 16-bit Thumb instruction), either leaving x's offset from the thread pointer in r0.  lld 21
+// links none of them; GNU ld 2.46 rewrites them by x's binding: a local symbol's into local-exec, a
+// global's into initial-exec, through a GOT slot holding the offset, even when the program defines
+// x.  bnld links no dynamic arm32 program, so the program defines every x, and bnld rewrites every
+// sequence into GNU ld's local-exec form, as it rewrites the program's own descriptors on x86-64
+// and AArch64: the pool word becomes x's offset, the call a nop, and the open-coded call's ADD
+// `mov r0, rN` (Thumb: a nop, r0 already the pool word), its LDR and BLX nops.  An open-coded
+// call's instruction must be one of the three, as GNU ld requires, its ADD writing r0, which GNU
+// ld does not check (another register would leave the offset out of r0); and a call must be a BL
+// or BLX, where GNU ld overwrites whatever is there.
+
+// isArm32TlsDescReloc reports whether a relocation of kind, in an object for machine, belongs to
+// an arm32 TLS descriptor sequence bnld rewrites (relaxArm32TlsDesc): TLS_GOTDESC, TLS_CALL,
+// THM_TLS_CALL, TLS_DESCSEQ, THM_TLS_DESCSEQ16.
+func isArm32TlsDescReloc(machine int, kind int) bool {
+	return machine == EM_ARM &&
+			(kind == R_ARM_TLS_GOTDESC || kind == R_ARM_TLS_CALL || kind == R_ARM_THM_TLS_CALL ||
+					kind == R_ARM_TLS_DESCSEQ || kind == R_ARM_THM_TLS_DESCSEQ16)
+}
+
+// relaxArm32TlsDesc rewrites arm32 TLS descriptor relocation rel of object o of t into local-exec,
+// its field at byteLoc in d (its input section), tp its symbol's offset from the thread pointer:
+// the pool word becomes tp (its addend, the call's PC-relative bias, dropped, as GNU ld drops
+// it); an Arm call (an unconditional BL, or BLX) `mov r0, r0`, a Thumb one (BL or BLX)
+// armThumbCallNop's halfwords; an open-coded call's ADD (armDescSeqPart, thumbDescSeqPart)
+// `mov r0, rN` (Thumb: a nop, `mov r8, r8`), its LDR and BLX nops.  Returns "" or an error: a call
+// other than a BL or BLX, an open-coded call's instruction of another shape, or a field past its
+// section's end.
+func relaxArm32TlsDesc(t @SymbolTable, o int, rel InputReloc, tp int64, d @[]uint8, byteLoc int,
+		symName *[]readonly char) @[]readonly char {
+	var obj @InputObject = t.Objs[o]
+	var width int = 4
+	if rel.Kind == R_ARM_THM_TLS_DESCSEQ16 { width = 2 }
+	if byteLoc < 0 || byteLoc + width > len(d) {
+		return buf.Concat("relocation offset out of range in ", obj.Path)
+	}
+	if rel.Kind == R_ARM_TLS_GOTDESC {
+		writeU32(d, byteLoc, tp)
+		return ""
+	}
+	// bnlint:allow managed-to-raw-assign - live local, read-only borrow
+	var r *[]readonly uint8 = d
+	var what *[]readonly char = "a TLS descriptor call other than a BL or BLX"
+	if rel.Kind == R_ARM_TLS_CALL {
+		var insn int64 = u32(r, byteLoc)
+		if (insn & 0xff000000) == 0xeb000000 || (insn & 0xfe000000) == 0xfa000000 {
+			writeU32(d, byteLoc, 0xe1a00000)
+			return ""
+		}
+	} else if rel.Kind == R_ARM_THM_TLS_CALL {
+		// 11110 S imm10, then 11 J1 x J2 imm11: BL, or BLX with x 0.
+		if (u16(r, byteLoc) & 0xf800) == 0xf000 && (u16(r, byteLoc + 2) & 0xc000) == 0xc000 {
+			hi, lo := armThumbCallNop(t)
+			writeHalf(d, byteLoc, hi)
+			writeHalf(d, byteLoc + 2, lo)
+			return ""
+		}
+	} else {
+		what = "an open-coded TLS descriptor call's instruction other than an ADD of the PC into r0, "
+				"`ldr rM, [rN, #4]` or `blx rM`"
+		if rel.Kind == R_ARM_TLS_DESCSEQ {
+			var insn int64 = u32(r, byteLoc)
+			var part int = armDescSeqPart(insn)
+			if part == arm32DescAdd {
+				writeU32(d, byteLoc, 0xe1a00000 | (insn & 0xf)) // mov r0, rN
+				return ""
+			}
+			if part >= 0 {
+				writeU32(d, byteLoc, 0xe1a00000)
+				return ""
+			}
+		} else if thumbDescSeqPart(u16(r, byteLoc)) >= 0 {
+			writeHalf(d, byteLoc, 0x46c0)
+			return ""
+		}
+	}
+	return tlsRelocError(what, rel.Kind, symName, "", obj.Path)
+}
+
+// The parts of an arm32 TLS descriptor sequence (arm32TlsDescPart): the pool word, a call, and
+// an open-coded call's ADD, LDR and BLX.
+const (
+	arm32DescWord int = 0
+	arm32DescCall int = 1
+	arm32DescAdd int = 2
+	arm32DescLdr int = 3
+	arm32DescBlx int = 4
+)
+
+// armDescSeqPart returns which instruction of an open-coded TLS descriptor call an Arm instruction
+// is, by the shapes GNU ld takes -- `add r0, pc, rN` (arm32DescAdd: GNU ld takes any destination,
+// bnld only r0), `ldr rM, [rN, #4]` (arm32DescLdr), `blx rM` (arm32DescBlx) -- or -1 for any
+// other.
+func armDescSeqPart(insn int64) int {
+	if (insn & 0xfffffff0) == 0xe08f0000 { return arm32DescAdd }
+	if (insn & 0xfff00fff) == 0xe5900004 { return arm32DescLdr }
+	if (insn & 0xfffffff0) == 0xe12fff30 { return arm32DescBlx }
+	return -1
+}
+
+// thumbDescSeqPart is armDescSeqPart for a 16-bit Thumb instruction: `add r0, pc`,
+// `ldr rM, [rN, #4]` or `blx rM`.
+func thumbDescSeqPart(insn int) int {
+	if insn == 0x4478 { return arm32DescAdd }
+	if (insn & 0xffc0) == 0x6840 { return arm32DescLdr }
+	if (insn & 0xff87) == 0x4780 { return arm32DescBlx }
+	return -1
+}
+
+// armThumbCallNop returns the two halfwords a Thumb TLS descriptor call becomes in t's link: GNU
+// ld's `nop.w` (f3af 8000) when an arm32 input's build attributes say Thumb-2 (ArmThumb2), else
+// its two NOP hints (bf00 bf00) when an input's architecture has the hint (ArmNopHint) -- but two
+// `mov r8, r8` (46c0 46c0) when none does, where GNU ld's hints would be undefined (before ARMv6T2,
+// outside the M profiles, or with no build attributes).
+func armThumbCallNop(t @SymbolTable) (int, int) {
+	var hint bool = false
+	for o := 0; o < len(t.Objs); o++ {
+		if t.Objs[o].ArmThumb2 { return 0xf3af, 0x8000 }
+		if t.Objs[o].ArmNopHint { hint = true }
+	}
+	if hint { return 0xbf00, 0xbf00 }
+	return 0x46c0, 0x46c0
+}
+
+// writeHalf writes the 16-bit value v at byte offset off of d, little-endian: a Thumb halfword.
+func writeHalf(d @[]uint8, off int, v int) {
+	d[off] = cast(uint8, v & 0xff)
+	d[off + 1] = cast(uint8, (v >> 8) & 0xff)
+}
+
+// arm32TlsDescSequences is tlsDescSequences for an arm32 object: "" or why its descriptor
+// relocations against some symbol cannot all belong to whole sequences -- an open-coded call's
+// ADDs, LDRs and BLXs not as many as each other, or pool words but no call of either form, or
+// calls but no pool word (arm32TlsDescMissing).  As on x86-64, one pool word's load can serve
+// several calls.  A symbol with an open-coded call's instruction of another shape, which the link
+// names (relaxArm32TlsDesc), or a relocation bnld does not link (isUnlinkedTlsDescReloc), is left
+// to the link.
+func arm32TlsDescSequences(obj @InputObject) @[]readonly char {
+	var seen bool = false
+	for r := 0; r < len(obj.Relocs) && !seen; r++ {
+		seen = isArm32TlsDescReloc(EM_ARM, obj.Relocs[r].Kind)
+	}
+	if !seen { return "" }
+	var counts @[]int = make_slice(int, len(obj.Symbols) * 5)
+	var skip @[]bool = make_slice(bool, len(obj.Symbols))
+	for r := 0; r < len(obj.Relocs); r++ {
+		var rel InputReloc = obj.Relocs[r]
+		if rel.SymIndex < 0 || rel.SymIndex >= len(obj.Symbols) { continue }
+		var part int = arm32TlsDescPart(obj, rel)
+		if part == -2 || isUnlinkedTlsDescReloc(EM_ARM, rel.Kind) { skip[rel.SymIndex] = true }
+		if part < 0 { continue }
+		var at int = rel.SymIndex * 5 + part
+		counts[at] = counts[at] + 1
+	}
+	for s := 0; s < len(obj.Symbols); s++ {
+		if skip[s] { continue }
+		var missing int = arm32TlsDescMissing(counts, s * 5)
+		if missing < 0 { continue }
+		kind, name := arm32TlsDescPartKind(missing)
+		return tlsRelocError(buf.Concat("a TLS descriptor sequence without its ", name), kind,
+				obj.Symbols[s].Name, "", obj.Path)
+	}
+	return ""
+}
+
+// arm32TlsDescPart returns which part of an arm32 TLS descriptor sequence relocation rel of obj
+// marks -- the pool word, a call, or an open-coded call's instruction, read from obj's bytes
+// (armDescSeqPart, thumbDescSeqPart) -- or -1 for none, one in a section the reader dropped among
+// them, or -2 for an open-coded call's instruction of another shape or past its section's end,
+// which the link reports.
+func arm32TlsDescPart(obj @InputObject, rel InputReloc) int {
+	if rel.Kind == R_ARM_TLS_GOTDESC { return arm32DescWord }
+	if rel.Kind == R_ARM_TLS_CALL || rel.Kind == R_ARM_THM_TLS_CALL { return arm32DescCall }
+	if rel.Kind != R_ARM_TLS_DESCSEQ && rel.Kind != R_ARM_THM_TLS_DESCSEQ16 { return -1 }
+	if rel.SecIndex < 0 || rel.SecIndex >= len(obj.Sections) { return -1 }
+	// bnlint:allow managed-to-raw-assign - a read-only view of the section's bytes, which obj keeps
+	var d *[]readonly uint8 = obj.Sections[rel.SecIndex].Data
+	var at int = cast(int, rel.Offset)
+	var part int = -1
+	if rel.Kind == R_ARM_TLS_DESCSEQ {
+		if at >= 0 && at + 4 <= len(d) { part = armDescSeqPart(u32(d, at)) }
+	} else if at >= 0 && at + 2 <= len(d) {
+		part = thumbDescSeqPart(u16(d, at))
+	}
+	if part < 0 { return -2 }
+	return part
+}
+
+// arm32TlsDescPartKind returns the relocation kind that marks part of an arm32 TLS descriptor
+// sequence (arm32TlsDescPart), and a name for it: the Arm call's for a call, and for an open-coded
+// call's instruction its TLS_DESCSEQ, named by the instruction.
+func arm32TlsDescPartKind(part int) (int, *[]readonly char) {
+	if part == arm32DescWord { return R_ARM_TLS_GOTDESC, "R_ARM_TLS_GOTDESC" }
+	if part == arm32DescCall { return R_ARM_TLS_CALL, "R_ARM_TLS_CALL" }
+	if part == arm32DescAdd { return R_ARM_TLS_DESCSEQ, "ADD's R_ARM_TLS_DESCSEQ" }
+	if part == arm32DescLdr { return R_ARM_TLS_DESCSEQ, "LDR's R_ARM_TLS_DESCSEQ" }
+	return R_ARM_TLS_DESCSEQ, "BLX's R_ARM_TLS_DESCSEQ"
+}
+
+// arm32TlsDescMissing returns a part (arm32TlsDescPart) some arm32 descriptor sequence of a symbol
+// lacks, from the counts of its parts at counts[at] .. counts[at + 4], or -1: an open-coded call's
+// instruction fewer than the most of the three; else the call when there are pool words but no
+// call of either form, the pool word when there are calls but no pool word.
+func arm32TlsDescMissing(counts @[]int, at int) int {
+	var most int = 0
+	for p := arm32DescAdd; p <= arm32DescBlx; p++ {
+		if counts[at + p] > most { most = counts[at + p] }
+	}
+	for p := arm32DescAdd; p <= arm32DescBlx; p++ {
+		if counts[at + p] < most { return p }
+	}
+	var calls int = counts[at + arm32DescCall] + most
+	if counts[at] > 0 && calls == 0 { return arm32DescCall }
+	if calls > 0 && counts[at] == 0 { return arm32DescWord }
+	return -1
+}

@@ -5811,6 +5811,43 @@ testing.Println(yl.a)
 > > > 4
 > "
 
+# --- Impls of one interface in two receiver shapes both stay parked.  One that can
+# never check -- `impl Bin`, Size having a pointer receiver -- holds the declarations
+# parked with it, the method's conversion waiting on either impl; `:drop` drops it, and
+# the rest resolve.  A name nothing parked goes by and an unknown command are errors. ---
+run_repl "drop-parked-impl" \
+"import \"pkg/builtins/testing\"
+interface Sizer { Size() int }
+type Bin struct { n int }
+var bb Bin = Bin{n: 5}
+impl Bin : Sizer
+impl *Bin : Sizer
+func (b *Bin) Size() int { var p *Sizer = b; _ = p; return b.n }
+var s *Sizer = &bb
+:drop impl Bin : Sizer
+testing.Println(s.Size())
+:drop s
+:frob
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> > > > impl Bin : Sizer parked (pending: Bin.Size)
+> impl *Bin : Sizer parked (pending: Bin.Size)
+> method Bin.Size parked (pending: Bin:Sizer)
+impl Bin : Sizer still parked (it does not check)
+impl *Bin : Sizer still parked (it does not check)
+method Bin.Size still parked (it does not check)
+<repl>:1:1: type Bin does not implement Sizer (method \`Size\` has a pointer receiver, which an impl on a value receiver cannot use)
+> variable s parked (pending: Bin:Sizer)
+> impl Bin : Sizer dropped
+impl *Bin : Sizer resolved
+method Bin.Size resolved
+variable s resolved
+> 5
+> no parked declaration is named s
+> unknown command \":frob\"
+> "
+
 # --- Setup-error case: a type error in the loaded module surfaces
 # as a NewReplSession error VALUE that the CLI shell prints
 # and exits on, BEFORE the banner/prompt.  Pins errors-as-values

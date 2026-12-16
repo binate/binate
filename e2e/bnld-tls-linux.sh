@@ -33,6 +33,14 @@
 # writes; bnld rewrites them as GNU ld does: into local-exec for the program's own variables and,
 # linked with libtlsdefs.so, into loads of a's and e's GOT slots; tlsdesccheck.c's check()
 # compares what they reach with the variables' addresses (17 .. 20 when one differs).
+# On arm32 tlsuse.c is also built with -fpic and tls.c with -fpic -fvisibility=hidden, whose
+# general-dynamic sequences (clang's only general- and local-dynamic code there) neither lld nor
+# GNU ld rewrites: bnld fills each variable's GOT pair (module 1, its offset in the block) and the
+# calls stay, so rt.c defines __tls_get_addr there, as a static program's C runtime does (9 when
+# it is passed a module other than 1).  And a bnas object reaches a and e by GCC's local-dynamic
+# sequences (TLSLDM, then TLSLDO), ld_base_e's pair named by e, the others' by a -- one pair, which
+# bnld fills with module 1 and offset 0 -- and tlsldcheck.c's check() compares what they reach
+# with a's and e's addresses (11 .. 13).
 # An arm32 link must load at 0x10000, lld's and GNU ld's arm32 base, and its e_flags say EABI 5,
 # hard-float.
 #   * static  — a freestanding program: rt.c finds the PT_TLS header through the auxiliary
@@ -184,6 +192,17 @@ typedef unsigned long u64;
 void set_tp(u64 tp);
 int check(void);
 static unsigned char area[512] __attribute__((aligned(64)));
+#if defined(__arm__)
+static volatile unsigned char *tls_block; /* module 1's block, the program's */
+static int tls_bad_module;
+
+/* __tls_get_addr for general- and local-dynamic code: ti holds a module index, 1 being a static
+   program's only module, and an offset in that module's block. */
+void *__tls_get_addr(u64 *ti) {
+    if (ti[0] != 1) tls_bad_module = 1;
+    return (void *)(tls_block + ti[1]);
+}
+#endif
 
 /* cstart sets the thread pointer up from PT_TLS (sp is the initial stack: argc, argv, envp,
    the auxiliary vector) and returns 42 when check() passes. */
@@ -222,7 +241,13 @@ int cstart(u64 *sp) {
     volatile unsigned char *src = (volatile unsigned char *)vaddr;
     for (u64 i = 0; i < memsz; i++) blk[i] = i < filesz ? src[i] : 0;
     set_tp(tp);
+#if defined(__arm__)
+    tls_block = blk;
     int r = check();
+    if (tls_bad_module) return 9;
+#else
+    int r = check();
+#endif
     return r == 0 ? 42 : r;
 }
 EOF
@@ -381,8 +406,9 @@ run_check() {
     fi
     if [ "$_code" != 42 ]; then
         echo "FAIL: $1 exited $_code, not 42 (1: an initial value, 2: alignment, 3: a write," \
-                "10: no PT_TLS, 11 .. 13: a local-dynamic address, 14 .. 16: a general-dynamic" \
-                "one, 17 .. 20: a tiny- or large-model descriptor one)" >&2
+                "9: a module index other than 1, 10: no PT_TLS, 11 .. 13: a local-dynamic" \
+                "address, 14 .. 16: a general-dynamic one, 17 .. 20: a tiny- or large-model" \
+                "descriptor one)" >&2
         exit 1
     fi
     echo "PASS: $1 runs (its thread-local variables start right, aligned, and keep writes)"
@@ -798,6 +824,9 @@ fi
 cc_obj armv7a-linux-gnueabihf tls -ftls-model=local-exec
 cc_obj armv7a-linux-gnueabihf tlsdefs
 cc_obj armv7a-linux-gnueabihf tlsuse
+cc_obj armv7a-linux-gnueabihf tlsusepic -fPIC
+cc_obj armv7a-linux-gnueabihf tlspic -fPIC -fvisibility=hidden
+cc_obj armv7a-linux-gnueabihf tlsldcheck
 cc_obj armv7a-linux-gnueabihf rt
 asm_obj linux-arm32 start_arm32 <<'EOF'
 .section text
@@ -827,7 +856,56 @@ link_exe tlsie_static_arm32 -target linux-arm32 "$TMP/start_arm32.o" \
         "$TMP/rt-armv7a-linux-gnueabihf.o" "$TMP/tlsuse-armv7a-linux-gnueabihf.o" \
         "$TMP/tlsdefs-armv7a-linux-gnueabihf.o"
 echo "PASS: tlsie_static_arm32 (initial-exec GOT slots) links to a static arm32 ELF"
-for _n in tls_static_arm32 tlsie_static_arm32; do
+# GCC's local-dynamic sequences: the pool word's pair, then the variable's offset added to the
+# block's address __tls_get_addr returns.
+asm_obj linux-arm32 tlsld_arm32 <<'EOF'
+.section text
+.global ld_a
+.global ld_e
+.global ld_base_e
+ld_a:
+	push {r4, lr}
+	ldr r0, Lma
+Lpa:	add r0, pc, r0
+	bl __tls_get_addr
+	ldr r1, Loa
+	add r0, r0, r1
+	pop {r4, pc}
+ld_e:
+	push {r4, lr}
+	ldr r0, Lme
+Lpe:	add r0, pc, r0
+	bl __tls_get_addr
+	ldr r1, Loe
+	add r0, r0, r1
+	pop {r4, pc}
+ld_base_e:
+	push {r4, lr}
+	ldr r0, Lmb
+Lpb:	add r0, pc, r0
+	bl __tls_get_addr
+	ldr r1, Loe
+	add r0, r0, r1
+	pop {r4, pc}
+Lma: .uint32 a(TLSLDM) + (. - Lpa - 8)
+Loa: .uint32 a(TLSLDO)
+Lme: .uint32 a(TLSLDM) + (. - Lpe - 8)
+Loe: .uint32 e(TLSLDO)
+Lmb: .uint32 e(TLSLDM) + (. - Lpb - 8)
+EOF
+link_exe tlsgd_static_arm32 -target linux-arm32 "$TMP/start_arm32.o" \
+        "$TMP/rt-armv7a-linux-gnueabihf.o" "$TMP/tlsusepic-armv7a-linux-gnueabihf.o" \
+        "$TMP/tlsdefs-armv7a-linux-gnueabihf.o"
+echo "PASS: tlsgd_static_arm32 (general-dynamic GOT pairs) links to a static arm32 ELF"
+link_exe tlspic_static_arm32 -target linux-arm32 "$TMP/start_arm32.o" \
+        "$TMP/rt-armv7a-linux-gnueabihf.o" "$TMP/tlspic-armv7a-linux-gnueabihf.o"
+echo "PASS: tlspic_static_arm32 (general-dynamic of its own variables) links to a static arm32 ELF"
+link_exe tlsld_static_arm32 -target linux-arm32 "$TMP/start_arm32.o" \
+        "$TMP/rt-armv7a-linux-gnueabihf.o" "$TMP/tlsldcheck-armv7a-linux-gnueabihf.o" \
+        "$TMP/tlsld_arm32.o" "$TMP/tlsdefs-armv7a-linux-gnueabihf.o"
+echo "PASS: tlsld_static_arm32 (local-dynamic's one GOT pair) links to a static arm32 ELF"
+for _n in tls_static_arm32 tlsie_static_arm32 tlsgd_static_arm32 tlspic_static_arm32 \
+        tlsld_static_arm32; do
     _ef="$(od -An -tx4 -j36 -N4 "$TMP/$_n" | tr -d ' ')"
     if [ "$_ef" != 05000400 ]; then
         echo "FAIL: $_n's e_flags are $_ef, not 05000400 (EABI 5, hard-float)" >&2
@@ -843,4 +921,7 @@ echo "PASS: the arm32 links load at 0x10000, and their e_flags say EABI 5, hard-
 can_run armv7l linux/arm/v7 /lib/ld-linux-armhf.so.3
 run_check tls_static_arm32 linux/arm/v7
 run_check tlsie_static_arm32 linux/arm/v7
+run_check tlsgd_static_arm32 linux/arm/v7
+run_check tlspic_static_arm32 linux/arm/v7
+run_check tlsld_static_arm32 linux/arm/v7
 exit 0

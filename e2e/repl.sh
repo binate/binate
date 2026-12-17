@@ -5812,9 +5812,10 @@ testing.Println(yl.a)
 > "
 
 # --- Impls of one interface in two receiver shapes both stay parked.  One that can
-# never check -- `impl Bin`, Size having a pointer receiver -- holds the declarations
-# parked with it, the method's conversion waiting on either impl; `:drop` drops it, and
-# the rest resolve.  A name nothing parked goes by and an unknown command are errors. ---
+# never check -- `impl Bin`, Size having a pointer receiver -- holds the others no
+# longer: the group the method's conversion makes, waiting on either impl, is checked
+# again without it, and the rest resolve.  It stays parked, failing, until `:drop` drops
+# it.  A name nothing parked goes by and an unknown command are errors. ---
 run_repl "drop-parked-impl" \
 "import \"pkg/builtins/testing\"
 interface Sizer { Size() int }
@@ -5834,15 +5835,11 @@ testing.Println(s.Size())
 > > > > impl Bin : Sizer parked (pending: Bin.Size)
 > impl *Bin : Sizer parked (pending: Bin.Size)
 > method Bin.Size parked (pending: Bin:Sizer)
-impl Bin : Sizer still parked (it does not check)
-impl *Bin : Sizer still parked (it does not check)
-method Bin.Size still parked (it does not check)
-<repl>:1:1: type Bin does not implement Sizer (method \`Size\` has a pointer receiver, which an impl on a value receiver cannot use)
-> variable s parked (pending: Bin:Sizer)
-> impl Bin : Sizer dropped
 impl *Bin : Sizer resolved
 method Bin.Size resolved
-variable s resolved
+impl Bin : Sizer still parked (it does not check)
+<repl>:1:1: type Bin does not implement Sizer (method \`Size\` has a pointer receiver, which an impl on a value receiver cannot use)
+> > impl Bin : Sizer dropped
 > 5
 > no parked declaration is named s
 > unknown command \":frob\"

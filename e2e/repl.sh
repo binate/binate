@@ -3630,7 +3630,7 @@ testing.Println(t.Size())
 "$BANNER
 > package pkg/builtins/testing loaded
 > > > > > > > > > warning: type Crate shadowed (incompatible definition); existing values and code keep the old type
-> > > variable t parked (pending: Crate:Sizer)
+> > > variable t parked (pending: *Crate:Sizer)
 > > variable t resolved
 > > 4
 > 5
@@ -3849,7 +3849,7 @@ var d @Shape = a
 > package pkg/builtins/testing loaded
 > > > > > > > > > 25
 > warning: interface Shape shadowed (incompatible definition); existing impls and values keep the old interface
-> > variable c parked (pending: Sq:Shape)
+> > variable c parked (pending: @Sq:Shape)
 > variable c resolved
 > 6
 > 9
@@ -4231,7 +4231,7 @@ testing.Println(o)
 > "
 
 # --- Case 54: an impl whose type lacks a method parks on it (`C.Size`); a
-# conversion needing the impl parks on the impl (`C:Sizer`); declaring the
+# conversion needing the impl parks on the impl (`*C:Sizer`); declaring the
 # method resolves both. ---
 run_repl "impl-parks-on-method" \
 "import \"pkg/builtins/testing\"
@@ -4248,7 +4248,7 @@ testing.Println(s2.Size())
 "$BANNER
 > package pkg/builtins/testing loaded
 > > > impl *C : Sizer parked (pending: C.Size)
-> > > variable s parked (pending: C:Sizer)
+> > > variable s parked (pending: *C:Sizer)
 > impl *C : Sizer resolved
 variable s resolved
 > > 4
@@ -4272,8 +4272,8 @@ testing.Println(asP(&dd).A(), asQ(&dd).B())
 " \
 "$BANNER
 > package pkg/builtins/testing loaded
-> > > > function asP parked (pending: D:P)
-> function asQ parked (pending: D:Q)
+> > > > function asP parked (pending: *D:P)
+> function asQ parked (pending: *D:Q)
 > > > function asP resolved
 function asQ resolved
 > > > 10 11
@@ -4295,7 +4295,7 @@ testing.Println(se.Size())
 "$BANNER
 > package pkg/builtins/testing loaded
 > > > impl *E : Sizer parked (pending: E.Size)
-> method E.Size parked (pending: E:Sizer)
+> method E.Size parked (pending: *E:Sizer)
 impl *E : Sizer resolved
 method E.Size resolved
 > > > > 3
@@ -4320,7 +4320,7 @@ testing.Println(j.M())
 "$BANNER
 > package pkg/builtins/testing loaded
 > > > > impl *K : I parked (pending: K.M)
-> method K.M parked (pending: K:I)
+> method K.M parked (pending: *K:I)
 impl *K : I resolved
 method K.M resolved
 > > > 105
@@ -4372,7 +4372,7 @@ testing.Println(asMine(&q).String())
 "$BANNER
 > package pkg/builtins/testing loaded
 > package pkg/builtins/lang loaded
-> > > function asMine parked (pending: Q:Stringer)
+> > > function asMine parked (pending: *Q:Stringer)
 > impl *Q : lang.Stringer parked (pending: Q.String)
 > impl *Q : lang.Stringer resolved
 > function asMine resolved
@@ -4398,7 +4398,7 @@ testing.Println(asB(&bb).N())
 "$BANNER
 > package pkg/builtins/testing loaded
 > > > > impl *Crate : B parked (pending: Crate.M, Crate.N)
-> function asB parked (pending: Crate:B)
+> function asB parked (pending: *Crate:B)
 > impl *Crate : A parked (pending: Crate.M)
 > impl *Crate : A resolved
 > impl *Crate : B resolved
@@ -4428,8 +4428,8 @@ testing.Println(t.Size())
 "$BANNER
 > package pkg/builtins/testing loaded
 > > > > impl PC : Sizer parked (pending: Crate.Size)
-> function sz parked (pending: Crate:Sizer)
-> > > <repl>:1:17: function sz is unresolved (pending: Crate:Sizer)
+> function sz parked (pending: *Crate:Sizer)
+> > > <repl>:1:17: function sz is unresolved (pending: *Crate:Sizer)
 > <repl>:1:5: impl PC : Sizer is unresolved (pending: Crate.Size)
 > impl PC : Sizer resolved
 function sz resolved
@@ -4454,7 +4454,7 @@ testing.Println(g.Get())
 "$BANNER
 > package pkg/builtins/testing loaded
 > > > impl *Cell : Getter[int] parked (pending: Cell.Get)
-> method Cell.Get parked (pending: Cell:Getter)
+> method Cell.Get parked (pending: *Cell:Getter)
 impl *Cell : Getter[int] resolved
 method Cell.Get resolved
 > > > > 9
@@ -5834,7 +5834,7 @@ testing.Println(s.Size())
 > package pkg/builtins/testing loaded
 > > > > impl Bin : Sizer parked (pending: Bin.Size)
 > impl *Bin : Sizer parked (pending: Bin.Size)
-> method Bin.Size parked (pending: Bin:Sizer)
+> method Bin.Size parked (pending: *Bin:Sizer)
 impl *Bin : Sizer resolved
 method Bin.Size resolved
 impl Bin : Sizer still parked (it does not check)

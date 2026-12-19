@@ -4454,7 +4454,7 @@ testing.Println(g.Get())
 "$BANNER
 > package pkg/builtins/testing loaded
 > > > impl *Cell : Getter[int] parked (pending: Cell.Get)
-> method Cell.Get parked (pending: *Cell:Getter)
+> method Cell.Get parked (pending: *Cell:Getter[int])
 impl *Cell : Getter[int] resolved
 method Cell.Get resolved
 > > > > 9

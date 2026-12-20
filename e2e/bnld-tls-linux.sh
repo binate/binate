@@ -60,6 +60,10 @@
 #               literal loads too), which keep their loads of GOT slots ld.so fills with the
 #               offsets from the thread pointer; run with the library's directory as
 #               LD_LIBRARY_PATH.  Without ld.lld these SKIP.
+#   * scripted — static programs (local-exec, initial-exec, and on aarch64 the tiny build's GOT
+#               slots) laid out by a scripted layout (bnld -driver): drivers/staticelf.bn on
+#               x86-64 and aarch64, which places the template as Link does, and on arm32 a
+#               driver of the script's own, loading at 0x10000; rt.c finds PT_TLS as above.
 # Each link is checked to have a PT_TLS header -- one using a library's thread-local storage
 # alone to have none -- whether or not the program can run here.
 #
@@ -106,6 +110,58 @@ if ! "$BINATE_DIR/scripts/build-bnld.sh" --bnc "$GEN2_BNC" -o "$BNLD" > "$TMP/bu
     exit 1
 fi
 . "$BINATE_DIR/scripts/lib/linux-libc-sysroot.sh"
+IFACE_DIRS="$("$BINATE_DIR/scripts/binate-paths.sh" --iface --base "$BINATE_DIR")"
+IMPL_DIRS="$("$BINATE_DIR/scripts/binate-paths.sh" --impl --base "$BINATE_DIR")"
+STATICELF="$BINATE_DIR/drivers/staticelf.bn"
+# A driver laying out a static arm32 Linux executable: the read-only group at 0x11000 (the
+# headers in the page below, so the image loads at 0x10000), then on a fresh page the
+# thread-local template -- .tdata, then .tbss -- and .data (with the GOT) and .bss.
+cat > "$TMP/scriptarm32.bn" <<'EOF'
+package "driver"
+
+import "pkg/binate/buf"
+import "pkg/binate/link"
+
+// Drive lays objs out as a static arm32 Linux executable at out.
+func Drive(objs @[]@[]char, out @[]char, target @[]char) @[]char {
+	var inputs @[]@link.InputObject = make_slice(@link.InputObject, len(objs))
+	for i := 0; i < len(objs); i++ {
+		obj, err := link.ReadObject(objs[i])
+		if len(err) != 0 { return buf.Concat("scriptarm32: read: ", err) }
+		inputs[i] = obj
+	}
+	var b @link.LayoutBuilder = link.NewLayout(link.EM_ARM)
+	b.SetInputs(inputs)
+	b.SetDot(0x11000)
+	_ = b.BeginSection(".text", link.SF_READ | link.SF_EXEC)
+	b.Place("*(.text*)", false)
+	b.EndSection()
+	_ = b.BeginSection(".rodata", link.SF_READ)
+	b.Place("*(.rodata*)", false)
+	b.EndSection()
+	b.AlignDot(0x1000)
+	_ = b.BeginSection(".tdata", link.SF_READ | link.SF_WRITE | link.SF_TLS)
+	b.Place("*(.tdata*)", false)
+	b.EndSection()
+	_ = b.BeginSection(".tbss", link.SF_READ | link.SF_WRITE | link.SF_TLS)
+	b.Place("*(.tbss*)", false)
+	b.EndSection()
+	_ = b.BeginSection(".data", link.SF_READ | link.SF_WRITE)
+	b.Place("*(.data*)", false)
+	b.Place("*(.got*)", false)
+	b.EndSection()
+	_ = b.BeginSection(".bss", link.SF_READ | link.SF_WRITE)
+	b.Place("*(.bss*)", false)
+	b.Place("*(COMMON)", false)
+	b.EndSection()
+	b.SetEntry("_start")
+	var ferr @[]readonly char = b.Finish()
+	if len(ferr) != 0 { return buf.Concat("scriptarm32: finish: ", ferr) }
+	var eerr @[]readonly char = b.EmitElf(out)
+	if len(eerr) != 0 { return buf.Concat("scriptarm32: emit: ", eerr) }
+	return buf.CopyStr("")
+}
+EOF
 
 cat > "$TMP/tlsdefs.c" <<'EOF'
 __thread int a = 42;
@@ -511,6 +567,14 @@ if [ "$GNU2" = 1 ]; then
 else
     echo "SKIP: tlsusedesc_static_x64 and tlsdesc_static_x64 need clang 19's -mtls-dialect=gnu2"
 fi
+link_exe tls_script_x64 -driver "$STATICELF" -I "$IFACE_DIRS" --impl-path "$IMPL_DIRS" \
+        -target linux-x64 "$TMP/start_x64.o" "$TMP/rt-x86_64-linux-gnu.o" \
+        "$TMP/tls-x86_64-linux-gnu.o"
+echo "PASS: tls_script_x64 (drivers/staticelf.bn) links to a static x86-64 ELF with PT_TLS"
+link_exe tlsie_script_x64 -driver "$STATICELF" -I "$IFACE_DIRS" --impl-path "$IMPL_DIRS" \
+        -target linux-x64 "$TMP/start_x64.o" "$TMP/rt-x86_64-linux-gnu.o" \
+        "$TMP/tlsuse-x86_64-linux-gnu.o" "$TMP/tlsdefs-x86_64-linux-gnu.o"
+echo "PASS: tlsie_script_x64 (drivers/staticelf.bn, initial-exec) links to a static x86-64 ELF"
 can_run x86_64 linux/amd64 /lib64/ld-linux-x86-64.so.2
 run_check tls_static_x64 linux/amd64
 run_check tlsie_static_x64 linux/amd64
@@ -521,6 +585,8 @@ if [ "$GNU2" = 1 ]; then
     run_check tlsusedesc_static_x64 linux/amd64
     run_check tlsdesc_static_x64 linux/amd64
 fi
+run_check tls_script_x64 linux/amd64
+run_check tlsie_script_x64 linux/amd64
 if SYSROOT="$(linux_libc_sysroot x86_64 "$TMP/sysroot_x64")"; then
     link_exe tls_dyn_x64 -target linux-x64 -dynamic --sysroot "$SYSROOT" "$TMP/dynstart_x64.o" \
             "$TMP/tls-x86_64-linux-gnu.o"
@@ -764,6 +830,18 @@ link_exe tlsdescm_static_a64 -target linux-aarch64 "$TMP/start_a64.o" \
         "$TMP/rt-aarch64-linux-gnu.o" "$TMP/tlsdesccheck-aarch64-linux-gnu.o" "$TMP/tlsdescm_a64.o" \
         "$TMP/tlsdefs-aarch64-linux-gnu.o"
 echo "PASS: tlsdescm_static_a64 (GNU as's tiny- and large-model descriptors) links (aarch64)"
+link_exe tls_script_a64 -driver "$STATICELF" -I "$IFACE_DIRS" --impl-path "$IMPL_DIRS" \
+        -target linux-aarch64 "$TMP/start_a64.o" "$TMP/rt-aarch64-linux-gnu.o" \
+        "$TMP/tls-aarch64-linux-gnu.o"
+echo "PASS: tls_script_a64 (drivers/staticelf.bn) links to a static aarch64 ELF with PT_TLS"
+link_exe tlsie_script_a64 -driver "$STATICELF" -I "$IFACE_DIRS" --impl-path "$IMPL_DIRS" \
+        -target linux-aarch64 "$TMP/start_a64.o" "$TMP/rt-aarch64-linux-gnu.o" \
+        "$TMP/tlsuse-aarch64-linux-gnu.o" "$TMP/tlsdefs-aarch64-linux-gnu.o"
+echo "PASS: tlsie_script_a64 (drivers/staticelf.bn, initial-exec) links to a static aarch64 ELF"
+link_exe tlsietiny_script_a64 -driver "$STATICELF" -I "$IFACE_DIRS" --impl-path "$IMPL_DIRS" \
+        -target linux-aarch64 "$TMP/start_a64.o" "$TMP/rt-aarch64-linux-gnu.o" \
+        "$TMP/tlsusetiny-aarch64-linux-gnu.o" "$TMP/tlsdefs-aarch64-linux-gnu.o"
+echo "PASS: tlsietiny_script_a64 (drivers/staticelf.bn, GOT slots) links to a static aarch64 ELF"
 can_run aarch64 linux/arm64 /lib/ld-linux-aarch64.so.1
 run_check tls_static_a64 linux/arm64
 run_check tlsie_static_a64 linux/arm64
@@ -773,6 +851,9 @@ run_check tlsdeschid_static_a64 linux/arm64
 run_check tlsld_static_a64 linux/arm64
 run_check tlsgd_static_a64 linux/arm64
 run_check tlsdescm_static_a64 linux/arm64
+run_check tls_script_a64 linux/arm64
+run_check tlsie_script_a64 linux/arm64
+run_check tlsietiny_script_a64 linux/arm64
 if SYSROOT="$(linux_libc_sysroot aarch64 "$TMP/sysroot_a64")"; then
     link_exe tls_dyn_a64 -target linux-aarch64 -dynamic --sysroot "$SYSROOT" "$TMP/dynstart_a64.o" \
             "$TMP/tls-aarch64-linux-gnu.o"
@@ -1006,8 +1087,17 @@ link_exe tlsdesc_static_arm32 -target linux-arm32 "$TMP/start_arm32.o" \
         "$TMP/rt-armv7a-linux-gnueabihf.o" "$TMP/tlsdesc32check-armv7a-linux-gnueabihf.o" \
         "$TMP/tlsdesc_arm32.o" "$TMP/tlsdesct_arm32.o" "$TMP/tlsdefs-armv7a-linux-gnueabihf.o"
 echo "PASS: tlsdesc_static_arm32 (Arm and Thumb TLS descriptors) links to a static arm32 ELF"
+link_exe tls_script_arm32 -driver "$TMP/scriptarm32.bn" -I "$IFACE_DIRS" \
+        --impl-path "$IMPL_DIRS" -target linux-arm32 "$TMP/start_arm32.o" \
+        "$TMP/rt-armv7a-linux-gnueabihf.o" "$TMP/tls-armv7a-linux-gnueabihf.o"
+echo "PASS: tls_script_arm32 (a scripted layout) links to a static arm32 ELF with PT_TLS"
+link_exe tlsie_script_arm32 -driver "$TMP/scriptarm32.bn" -I "$IFACE_DIRS" \
+        --impl-path "$IMPL_DIRS" -target linux-arm32 "$TMP/start_arm32.o" \
+        "$TMP/rt-armv7a-linux-gnueabihf.o" "$TMP/tlsuse-armv7a-linux-gnueabihf.o" \
+        "$TMP/tlsdefs-armv7a-linux-gnueabihf.o"
+echo "PASS: tlsie_script_arm32 (a scripted layout, initial-exec GOT slots) links (arm32)"
 for _n in tls_static_arm32 tlsie_static_arm32 tlsgd_static_arm32 tlspic_static_arm32 \
-        tlsld_static_arm32 tlsdesc_static_arm32; do
+        tlsld_static_arm32 tlsdesc_static_arm32 tls_script_arm32 tlsie_script_arm32; do
     _ef="$(od -An -tx4 -j36 -N4 "$TMP/$_n" | tr -d ' ')"
     if [ "$_ef" != 05000400 ]; then
         echo "FAIL: $_n's e_flags are $_ef, not 05000400 (EABI 5, hard-float)" >&2
@@ -1027,4 +1117,6 @@ run_check tlsgd_static_arm32 linux/arm/v7
 run_check tlspic_static_arm32 linux/arm/v7
 run_check tlsld_static_arm32 linux/arm/v7
 run_check tlsdesc_static_arm32 linux/arm/v7
+run_check tls_script_arm32 linux/arm/v7
+run_check tlsie_script_arm32 linux/arm/v7
 exit 0

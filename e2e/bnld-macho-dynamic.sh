@@ -19,6 +19,9 @@
 #   * weakabs — GOT-loads a WEAK, genuinely-absent import and exits 42 iff it bound to 0:
 #     the weak-import path (BIND_SYMBOL_FLAGS_WEAK_IMPORT / N_WEAK_REF), which dyld binds
 #     to 0 rather than aborting the load as it would for an absent strong import.
+#   * dbind  — two data words naming libSystem's _exit, the second with an addend of 8, which
+#     dyld binds where they sit (no stub or __got slot: only data words name _exit); exits 42
+#     through the first iff the second is the first plus 8.
 #   * ctors  — a clang C object (SKIP without clang) with two prioritized constructors and
 #     a destructor, exiting 42 iff the constructors ran in order: __mod_init_func kept as
 #     such in __DATA, so dyld runs it, and ___dso_handle (the destructor's __cxa_atexit
@@ -220,6 +223,35 @@ Lzero:
 EOF
 echo "PASS: weakabs links to a dynamically-linked arm64 Mach-O (weak import: _bnld_absent_weak_xyz)"
 
+# ----- dbind: data words naming an import.  lptr holds _exit and lptr8 _exit+8, each bound by dyld
+#       where it sits; only these words name _exit, so it has no stub or __got slot.  _start
+#       loads both and calls _exit(42) through lptr iff lptr8 is lptr plus 8 (exit 7 otherwise); an
+#       unbound word would hold 0, and the call through it would crash. -----
+asm_link_macho dbind <<'EOF'
+.arch aarch64
+.section data
+lptr:
+	.uint64 _exit
+lptr8:
+	.uint64 _exit+8
+.section text
+.global _start
+.global _exit
+_start:
+	adrp x9, lptr
+	add x9, x9, #:lo12:lptr
+	ldr x10, [x9]
+	ldr x11, [x9, #8]
+	sub x11, x11, #8
+	mov w0, #42
+	cmp x10, x11
+	b.eq Lcall
+	mov w0, #7
+Lcall:
+	blr x10
+EOF
+echo "PASS: dbind links to a dynamically-linked arm64 Mach-O (data words bound to _exit)"
+
 # ----- ctors: C constructors and a destructor run.  clang compiles a C object with a
 #       priority-101 constructor, a default-priority one that prints, a destructor that prints,
 #       and a main returning 42 only if both constructors ran, in priority order.  clang puts
@@ -334,6 +366,13 @@ if [ "$CAN_RUN" = 1 ]; then
         exit 1
     fi
     echo "PASS: weakabs ran — an absent weak import bound to 0 (not a load failure) and exited 42"
+
+    "$TMP/dbind"; _code=$?
+    if [ "$_code" != 42 ]; then
+        echo "FAIL: dbind expected exit 42 (data words bound to _exit and _exit+8), got $_code" >&2
+        exit 1
+    fi
+    echo "PASS: dbind ran — data words bound to _exit and _exit+8, called through, exited 42"
 
     if [ "$HAVE_CLANG" = 1 ]; then
         _out="$("$TMP/ctors")"; _code=$?

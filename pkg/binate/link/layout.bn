@@ -25,7 +25,8 @@ type OutputSection struct {
 
 // LayoutResult is the set of output sections produced by Layout, in load order
 // (.text, .rodata, .ARM.exidx, .eh_frame_hdr, .eh_frame, .tdata, .tbss, .preinit_array,
-// .init_array, .fini_array, .data, .bss — omitting any that are empty).  Layout fills
+// .init_array, .fini_array, .data, a Mach-O object's __thread_vars, __thread_data and
+// __thread_bss, .bss — omitting any that are empty).  Layout fills
 // ArrayStart / ArrayEnd with each array kind's address range (indexed by kind -
 // kindPreinitArray), start == end where the array would be when it is empty — what the
 // bracketing symbols (`__init_array_start` …) are defined as — and ArraySec with its output
@@ -50,7 +51,11 @@ type LayoutResult struct {
 // The output-section kinds, in load order, as GNU ld's default script orders them: arm32's
 // unwind index (`.ARM.exidx`), the unwind tables' search table (`.eh_frame_hdr`) and the tables
 // (`.eh_frame`) close the read-only group, and the thread-local template (`.tdata`, `.tbss`)
-// and the arrays open the writable group, before .data.
+// and the arrays open the writable group, before .data.  A Mach-O object's thread-local
+// variables -- their descriptors (__thread_vars), then their template (__thread_data,
+// __thread_bss) -- follow .data: lld places the template there, last among the sections with
+// file bytes and its zero fill first among the zero fill, and the descriptors by input order,
+// which one kind cannot follow.
 const (
 	kindText int = 0
 	kindRodata int = 1
@@ -63,8 +68,11 @@ const (
 	kindInitArray int = 8
 	kindFiniArray int = 9
 	kindData int = 10
-	kindBss int = 11
-	kindCount int = 12
+	kindTlvVars int = 11
+	kindTlvData int = 12
+	kindTlvBss int = 13
+	kindBss int = 14
+	kindCount int = 15
 )
 
 // linkPageSize is the load-segment page size.  The writable group's start is
@@ -83,10 +91,14 @@ func elfPageSize(machine int) int {
 	return linkPageSize
 }
 
-// kindOf classifies an input section by its name, normalized flags, ELF type and Link.  The unwind
+// kindOf classifies an input section by its name, normalized flags, ELF type (or a Mach-O
+// thread-local variables' section's own, parse_macho_tlv.bn) and Link.  The unwind
 // tables (`.eh_frame`) are an output section of their own, whatever their flags, which their
 // search table (`.eh_frame_hdr`, linker-made) points at.
 func kindOf(flags int, stype int, name *[]readonly char, link int) int {
+	if stype == SHT_MACHO_TLV_VARS { return kindTlvVars }
+	if stype == SHT_MACHO_TLV_DATA { return kindTlvData }
+	if stype == SHT_MACHO_TLV_BSS { return kindTlvBss }
 	if charsEqual(name, ".eh_frame_hdr") { return kindEhFrameHdr }
 	if isEhFrame(name) { return kindEhFrame }
 	if isArmExidx(stype, link) { return kindArmExidx }
@@ -101,7 +113,8 @@ func kindOf(flags int, stype int, name *[]readonly char, link int) int {
 	return kindRodata
 }
 
-// kindName returns the conventional output-section name for a kind.
+// kindName returns the conventional output-section name for a kind: for a Mach-O thread-local
+// variables' kind, its Mach-O section's, by which the writer types it (machoTlvOutputType).
 func kindName(k int) @[]char {
 	if k == kindText { return buf.CopyStr(".text") }
 	if k == kindRodata { return buf.CopyStr(".rodata") }
@@ -114,6 +127,9 @@ func kindName(k int) @[]char {
 	if k == kindInitArray { return buf.CopyStr(".init_array") }
 	if k == kindFiniArray { return buf.CopyStr(".fini_array") }
 	if k == kindData { return buf.CopyStr(".data") }
+	if k == kindTlvVars { return buf.CopyStr("__thread_vars") }
+	if k == kindTlvData { return buf.CopyStr("__thread_data") }
+	if k == kindTlvBss { return buf.CopyStr("__thread_bss") }
 	return buf.CopyStr(".bss")
 }
 
@@ -185,9 +201,13 @@ func sortByKey(keys @[]uint64, vals @[]uint64) {
 // Layout merges the objects' content sections into per-kind output sections,
 // records each input section's placement (OutIndex/OutOffset), and assigns
 // virtual addresses starting at base (each output section aligned to the maximum
-// alignment of its inputs, the thread-local template's start to its whole alignment).  Empty
-// kinds are omitted.  `.tbss` takes no room in the image (each thread's copy of the template
-// holds it), so what follows it starts at `.tdata`'s end.  The writable group (the template,
+// alignment of its inputs, the thread-local template's start to its whole alignment, and each of
+// a Mach-O template's sections to that template's, as ld64 and lld align them).  Empty kinds are
+// omitted, but for a Mach-O template's with inputs, all of size 0 (zero-size variables, whose
+// offset is the template's end), as both linkers keep it.  `.tbss` takes no room in the image
+// (each thread's copy of the template holds it), so
+// what follows it starts at `.tdata`'s end; a Mach-O template's __thread_bss takes its room, as
+// both linkers lay it out.  The writable group (the template,
 // the arrays, .data, .bss) is page-aligned away from the read-only/exec group (.text through
 // .eh_frame)
 // so emit can map them as separate-permission PT_LOADs — addresses are frozen
@@ -226,6 +246,9 @@ func layoutOn(objs @[]@InputObject, base uint64, pageSize int, shiftRW bool) @La
 	var kindSize @[]uint64 = make_slice(uint64, kindCount)
 	var kindAlign @[]int = make_slice(int, kindCount)
 	for k := 0; k < kindCount; k++ { kindAlign[k] = 1 }
+	// kindKept[k]: kind k has an output section -- it has bytes, or it is a Mach-O template's with
+	// inputs (zero-size variables), all of size 0.
+	var kindKept @[]bool = make_slice(bool, kindCount)
 
 	// Pass A: assign each input section a kind and an offset within that kind;
 	// accumulate per-kind sizes and alignments.  OutIndex temporarily holds the
@@ -239,17 +262,19 @@ func layoutOn(objs @[]@InputObject, base uint64, pageSize int, shiftRW bool) @La
 			obj.Sections[s].OutIndex = k
 			if k == kindInitArray || k == kindFiniArray || k == kindArmExidx { continue }
 			placeInKind(obj, s, k, kindSize, kindAlign)
+			if k == kindTlvData || k == kindTlvBss { kindKept[k] = true }
 		}
 	}
 	placeArrayByPriority(objs, kindInitArray, ".init_array", kindSize, kindAlign)
 	placeArrayByPriority(objs, kindFiniArray, ".fini_array", kindSize, kindAlign)
 	var gaps @[]exidxGap = placeArmExidx(objs, kindSize, kindAlign)
 
-	// Map each non-empty kind to its final output-section index (load order).
+	// Map each kept kind to its final output-section index (load order).
 	var kindToFinal @[]int = make_slice(int, kindCount)
 	var nOut int = 0
 	for k := 0; k < kindCount; k++ {
-		if kindSize[k] > 0 {
+		if kindSize[k] > 0 { kindKept[k] = true }
+		if kindKept[k] {
 			kindToFinal[k] = nOut
 			nOut = nOut + 1
 		} else {
@@ -274,6 +299,8 @@ func layoutOn(objs @[]@InputObject, base uint64, pageSize int, shiftRW bool) @La
 	var openedRW bool = false // begun the writable group (the template, the arrays, .data, .bss)
 	var tlsAlign int = kindAlign[kindTdata]
 	if kindAlign[kindTbss] > tlsAlign { tlsAlign = kindAlign[kindTbss] }
+	var tlvAlign int = kindAlign[kindTlvData] // a Mach-O template's, each of its sections'
+	if kindAlign[kindTlvBss] > tlvAlign { tlvAlign = kindAlign[kindTlvBss] }
 	var arrayStart @[]uint64 = make_slice(uint64, 3)
 	var arrayEnd @[]uint64 = make_slice(uint64, 3)
 	var arraySec @[]int = make_slice(int, 3)
@@ -281,7 +308,7 @@ func layoutOn(objs @[]@InputObject, base uint64, pageSize int, shiftRW bool) @La
 	var exidxEnd uint64 = vaddr
 	for k := 0; k < kindCount; k++ {
 		var isArray bool = k >= kindPreinitArray && k <= kindFiniArray
-		if kindSize[k] == 0 {
+		if !kindKept[k] {
 			if isArray {
 				arrayStart[k - kindPreinitArray] = vaddr
 				arrayEnd[k - kindPreinitArray] = vaddr
@@ -310,8 +337,9 @@ func layoutOn(objs @[]@InputObject, base uint64, pageSize int, shiftRW bool) @La
 		os.Name = kindName(k)
 		os.Flags = kindFlags(k)
 		os.Align = kindAlign[k]
+		if k == kindTlvData || k == kindTlvBss { os.Align = tlvAlign }
 		os.Size = kindSize[k]
-		var al uint64 = cast(uint64, kindAlign[k])
+		var al uint64 = cast(uint64, os.Align)
 		if k == kindTdata || (k == kindTbss && kindSize[kindTdata] == 0) { al = cast(uint64, tlsAlign) }
 		var unaligned uint64 = vaddr // where `.tdata` ends, for what follows `.tbss`
 		if al > 1 {
@@ -332,7 +360,7 @@ func layoutOn(objs @[]@InputObject, base uint64, pageSize int, shiftRW bool) @La
 			exidxEnd = vaddr
 		}
 		if !isRW { placedRO = true }
-		if k == kindBss || k == kindTbss {
+		if k == kindBss || k == kindTbss || k == kindTlvBss {
 			os.Data = make_slice(uint8, 0)
 		} else if !fitsHostInt(kindSize[k]) {
 			var big @LayoutResult = make(LayoutResult)

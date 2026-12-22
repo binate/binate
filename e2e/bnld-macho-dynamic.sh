@@ -22,6 +22,10 @@
 #   * dbind  — two data words naming libSystem's _exit, the second with an addend of 8, which
 #     dyld binds where they sit (no stub or __got slot: only data words name _exit); exits 42
 #     through the first iff the second is the first plus 8.
+#   * tlv    — thread-local variables: _v (41) in __thread_data and _w in __thread_bss, aligned
+#     to 16, each reached by a TLVP load of its descriptor in __thread_vars and a call through
+#     the descriptor's thunk, which dyld binds to libSystem's __tlv_bootstrap; sets w to 1 and
+#     exits with v + w (42).
 #   * ctors  — a clang C object (SKIP without clang) with two prioritized constructors and
 #     a destructor, exiting 42 iff the constructors ran in order: __mod_init_func kept as
 #     such in __DATA, so dyld runs it, and ___dso_handle (the destructor's __cxa_atexit
@@ -29,6 +33,10 @@
 #   * comm   — two clang C objects (SKIP without clang) sharing common symbols, plus a common
 #     that a weak definition supersedes (as in ld64): the commons allocated in __DATA, not
 #     imported from libSystem.
+#   * tlvc   — a clang C object (SKIP without clang) with `__thread` variables, one initialized
+#     and one zero-filled, which a second thread (pthread) changes in its own copies; exits 42
+#     iff the main thread's copies kept their values and the second thread's started from the
+#     template.
 #
 # Static Mach-O does not run on macOS arm64 (the kernel mandates dyld), so this is the
 # path to a bnld-linked binary that runs on this platform.  The build + link +
@@ -252,6 +260,60 @@ Lcall:
 EOF
 echo "PASS: dbind links to a dynamically-linked arm64 Mach-O (data words bound to _exit)"
 
+# ----- tlv: thread-local variables.  _v's initial bytes (41) are in __thread_data and _w's (4
+#       bytes, aligned to 16) in __thread_bss; their descriptors, in __thread_vars, name
+#       __tlv_bootstrap as their thunk, which dyld binds, and their offsets in the template.
+#       _start reaches each descriptor by a TLVP load (an ADRP and an LDR, which bnld makes an
+#       ADD), calls its thunk for the variable's address in this thread, sets w to 1, and exits
+#       with v + w. -----
+asm_link_macho tlv <<'EOF'
+.arch aarch64
+.section tdata
+.p2align 2
+_v$tlv$init:
+	.uint32 41
+.tbss _w$tlv$init, 4, 4
+.section thread_vars
+.global __tlv_bootstrap
+.global _v
+_v:
+	.uint64 __tlv_bootstrap
+	.uint64 0
+	.uint64 _v$tlv$init
+.global _w
+_w:
+	.uint64 __tlv_bootstrap
+	.uint64 0
+	.uint64 _w$tlv$init
+.section text
+.global _start
+.global _exit
+_start:
+	stp x29, x30, [sp, #-32]!
+	mov x29, sp
+	adrp x0, _w@TLVPPAGE
+	ldr x0, [x0, _w@TLVPPAGEOFF]
+	ldr x8, [x0]
+	blr x8
+	mov w9, #1
+	str w9, [x0]
+	adrp x0, _v@TLVPPAGE
+	ldr x0, [x0, _v@TLVPPAGEOFF]
+	ldr x8, [x0]
+	blr x8
+	ldr w10, [x0]
+	str x10, [sp, #16]
+	adrp x0, _w@TLVPPAGE
+	ldr x0, [x0, _w@TLVPPAGEOFF]
+	ldr x8, [x0]
+	blr x8
+	ldr w9, [x0]
+	ldr x10, [sp, #16]
+	add w0, w10, w9
+	bl _exit
+EOF
+echo "PASS: tlv links to a dynamically-linked arm64 Mach-O (thread-local variables)"
+
 # ----- ctors: C constructors and a destructor run.  clang compiles a C object with a
 #       priority-101 constructor, a default-priority one that prints, a destructor that prints,
 #       and a main returning 42 only if both constructors ran, in priority order.  clang puts
@@ -316,6 +378,40 @@ EOF
     fi
     chmod +x "$TMP/comm"
     echo "PASS: comm links to a dynamic arm64 Mach-O (common symbols allocated, not imported)"
+
+    # tlvc: clang's thread-local variables, in __thread_data (tv, initially 5) and __thread_bss
+    # (tz), reached through their descriptors.  main sets its copies to 6 and 1, and a second
+    # thread changes its own, from the template's 5 and 0, to 15 and 3 and returns their sum;
+    # main exits 42 iff its copies kept 6 and 1 and the thread returned 18.
+    cat > "$TMP/tlvc.c" <<'EOF'
+#include <pthread.h>
+__thread int tv = 5;
+__thread int tz;
+static void *th(void *a) { (void)a; tv += 10; tz = 3; return (void *)(long)(tv + tz); }
+int main(void) {
+    pthread_t t;
+    void *r;
+    tv += 1;
+    tz = 1;
+    if (pthread_create(&t, 0, th, 0) != 0) return 2;
+    if (pthread_join(t, &r) != 0) return 3;
+    return (tv == 6 && tz == 1 && (long)r == 18) ? 42 : 1;
+}
+EOF
+    if ! clang -c -O0 -target arm64-apple-macos11 -o "$TMP/tlvc.o" "$TMP/tlvc.c" \
+            > "$TMP/tlvc.cc.log" 2>&1; then
+        echo "FAIL: clang could not compile tlvc.c" >&2
+        cat "$TMP/tlvc.cc.log" >&2
+        exit 1
+    fi
+    if ! "$BNLD" -target macos-arm64 -dynamic -e _main -o "$TMP/tlvc" "$TMP/tlvc.o" \
+            > "$TMP/tlvc.link.log" 2>&1; then
+        echo "FAIL: bnld could not dynamically link tlvc (C thread-local variables)" >&2
+        cat "$TMP/tlvc.link.log" >&2
+        exit 1
+    fi
+    chmod +x "$TMP/tlvc"
+    echo "PASS: tlvc links to a dynamic arm64 Mach-O (clang's thread-local variables)"
 else
     echo "SKIP: ctors needs clang to compile its C object"
 fi
@@ -374,6 +470,13 @@ if [ "$CAN_RUN" = 1 ]; then
     fi
     echo "PASS: dbind ran — data words bound to _exit and _exit+8, called through, exited 42"
 
+    "$TMP/tlv"; _code=$?
+    if [ "$_code" != 42 ]; then
+        echo "FAIL: tlv expected exit 42 (v's 41 from the template, w set to 1), got $_code" >&2
+        exit 1
+    fi
+    echo "PASS: tlv ran — thread-local variables reached through their descriptors, exited 42"
+
     if [ "$HAVE_CLANG" = 1 ]; then
         _out="$("$TMP/ctors")"; _code=$?
         if [ "$_code" != 42 ]; then
@@ -391,6 +494,12 @@ if [ "$CAN_RUN" = 1 ]; then
             exit 1
         fi
         echo "PASS: comm ran — the merged commons were writable, and the weak w beat the common"
+        "$TMP/tlvc"; _code=$?
+        if [ "$_code" != 42 ]; then
+            echo "FAIL: tlvc expected exit 42 (each thread its own copies), got $_code" >&2
+            exit 1
+        fi
+        echo "PASS: tlvc ran — a second thread changed its own copies of the variables"
     fi
 else
     echo "SKIP: Mach-O binaries not run here ($_skip_note) — build+structure verified"

@@ -1,0 +1,209 @@
+package "pkg/binate/link"
+
+import "pkg/binate/buf"
+
+// A Mach-O object's relocations (parseMachoBytes's): each section's relocation_info entries,
+// translated to bnld's canonical (ELF-numbered) relocation kinds -- an ARM64_RELOC_ADDEND entry
+// giving the next one's addend, a SUBTRACTOR entry and the UNSIGNED after it one difference
+// (diffreloc.bn).
+
+// AArch64 Mach-O relocation types (relocation_info r_type), translated to the
+// canonical R_AARCH64_* kinds below.
+const (
+	ARM64_RELOC_UNSIGNED int = 0
+	ARM64_RELOC_SUBTRACTOR int = 1
+	ARM64_RELOC_BRANCH26 int = 2
+	ARM64_RELOC_PAGE21 int = 3
+	ARM64_RELOC_PAGEOFF12 int = 4
+	ARM64_RELOC_GOT_LOAD_PAGE21 int = 5
+	ARM64_RELOC_GOT_LOAD_PAGEOFF12 int = 6
+	ARM64_RELOC_ADDEND int = 10
+)
+
+// machoReloc translates an arm64 relocation_info (type/length) into a canonical
+// (kind, addend, ok) triple.  addendIn is the pending ARM64_RELOC_ADDEND value (0 if
+// none).  secData is this reloc's section bytes: UNSIGNED's addend is implicit in
+// the field there, and PAGEOFF12 needs the opcode to tell an ADD from a load/store and
+// the load/store's access size (ldstLo12KindForInsn); a PAGEOFF12 on any other
+// instruction returns ok=false.  A field read past the section end returns ok=false
+// rather than aborting.
+func machoReloc(rtype int, rlength int, secData *[]readonly uint8, rAddr int,
+		addendIn int64) (int, int64, bool) {
+	if rtype == ARM64_RELOC_UNSIGNED {
+		if rlength == 3 {
+			if rAddr < 0 || rAddr + 8 > len(secData) { return 0, 0, false }
+			return R_AARCH64_ABS64, u64(secData, rAddr), true
+		}
+		if rlength == 2 {
+			// A 32-bit UNSIGNED is absolute (S + A); its implicit addend is the word,
+			// sign-extended so a negative offset survives.
+			if rAddr < 0 || rAddr + 4 > len(secData) { return 0, 0, false }
+			return R_AARCH64_ABS32, cast(int64, cast(int32, u32(secData, rAddr))), true
+		}
+		return 0, 0, false
+	}
+	if rtype == ARM64_RELOC_BRANCH26 { return R_AARCH64_CALL26, addendIn, true }
+	if rtype == ARM64_RELOC_PAGE21 { return R_AARCH64_ADR_PREL_PG_HI21, addendIn, true }
+	if rtype == ARM64_RELOC_GOT_LOAD_PAGE21 { return R_AARCH64_ADR_GOT_PAGE, 0, true }
+	if rtype == ARM64_RELOC_GOT_LOAD_PAGEOFF12 { return R_AARCH64_LD64_GOT_LO12_NC, 0, true }
+	if rtype == ARM64_RELOC_PAGEOFF12 {
+		// PAGEOFF12 patches an ADD (address) or a load/store (direct load) low-12
+		// field; the ELF vocabulary distinguishes them, so pick by the opcode.
+		if rAddr < 0 || rAddr + 4 > len(secData) { return 0, 0, false }
+		var insn int64 = u32(secData, rAddr)
+		// ADD (immediate) with sh=0 only: with sh=1 (`lsl #12`) the CPU would add the
+		// patched page offset shifted left 12 — a different address.
+		if (insn & 0x7fc00000) == 0x11000000 { return R_AARCH64_ADD_ABS_LO12_NC, addendIn, true }
+		var ldstKind int = ldstLo12KindForInsn(insn)
+		if ldstKind == 0 { return 0, 0, false }
+		return ldstKind, addendIn, true
+	}
+	return 0, 0, false
+}
+
+// ldstLo12KindForInsn returns the R_AARCH64_LDST*_ABS_LO12_NC kind matching the
+// access size of an AArch64 load/store (unsigned immediate) instruction — the form a
+// PAGEOFF12 patches — or 0 when insn is not one.  The imm12 of that form is scaled by
+// the access size, so the kind must match it exactly: a byte load's imm12 counts
+// bytes, a 128-bit Qt load's counts 16-byte units.  Encoding: size[31:30] 111 V[26]
+// 01 opc[23:22] imm12 Rn Rt.  General-purpose (V=0) accesses are 1 << size bytes
+// (LDRB/LDRSB, LDRH/LDRSH, 32-bit LDR/STR/LDRSW, 64-bit LDR/STR/PRFM); SIMD&FP (V=1)
+// are 1 << size bytes for B/H/S/D, and 16 for Q (size=00 with opc=1x).  The
+// unallocated encodings — V=1 opc=1x with size != 00, and V=0 opc=11 with size 10
+// or 11 — are rejected.
+func ldstLo12KindForInsn(insn int64) int {
+	if (insn & 0x3b000000) != 0x39000000 { return 0 }
+	var size int64 = (insn >> 30) & 3
+	var isSimd bool = ((insn >> 26) & 1) != 0
+	var opcHigh bool = ((insn >> 23) & 1) != 0
+	if isSimd && opcHigh {
+		if size != 0 { return 0 }
+		return R_AARCH64_LDST128_ABS_LO12_NC
+	}
+	if !isSimd && size >= 2 && ((insn >> 22) & 3) == 3 { return 0 }
+	if size == 0 { return R_AARCH64_LDST8_ABS_LO12_NC }
+	if size == 1 { return R_AARCH64_LDST16_ABS_LO12_NC }
+	if size == 2 { return R_AARCH64_LDST32_ABS_LO12_NC }
+	return R_AARCH64_LDST64_ABS_LO12_NC
+}
+
+// readMachoRelocs reads the relocations of obj's sections from data, the bytes of the object at
+// path -- section i's secNreloc[i] relocation_info entries at offset secReloff[i] -- translated
+// to canonical kinds, or returns why it cannot.
+func readMachoRelocs(data *[]readonly uint8, obj @InputObject, secReloff @[]int, secNreloc @[]int,
+		path *[]readonly char) (@[]InputReloc, @[]readonly char) {
+	var none @[]InputReloc
+	var dlen int = len(data)
+	var nSec int = len(obj.Sections)
+	var machine int = obj.Machine
+	// Relocations: per section, translate each relocation_info to a canonical kind.
+	// ARM64_RELOC_ADDEND carries the addend for the immediately-following reloc.  The
+	// r_type table (machoReloc's) is arm64's; x86-64 shares the numeric space with different
+	// meanings, so translating an x86-64 object's relocs here would silently emit the
+	// wrong kinds — reject them loud until an x86-64 translation exists.
+	var totalRel int = 0
+	for i := 0; i < nSec; i++ { totalRel = totalRel + secNreloc[i] }
+	if totalRel > 0 && machine != EM_AARCH64 {
+		return none, "non-arm64 Mach-O relocations not yet supported"
+	}
+	// Bound by the file size (8 bytes/reloc) before allocating.
+	if totalRel < 0 || totalRel > dlen / 8 { return none, "relocation count out of range" }
+	var relocs @[]InputReloc = make_slice(InputReloc, totalRel)
+	var w int = 0
+	for i := 0; i < nSec; i++ {
+		var base int = secReloff[i]
+		if secNreloc[i] > 0 && base < 0 { return none, "relocation table offset out of range" }
+		var pending int = 0
+		var havePending bool = false
+		var subSym int = 0 // a SUBTRACTOR's symbol, for the UNSIGNED it pairs with
+		var subAddr int64 = 0
+		var subLen int = 0
+		var haveSub bool = false
+		for r := 0; r < secNreloc[i]; r++ {
+			var e int = base + r * 8
+			if e + 8 > dlen { return none, "relocation out of range" }
+			var rAddr int64 = u32(data, e + 0)
+			// The top bit of the first word marks a scattered_relocation_info, whose
+			// layout differs; arm64 never emits them, so reject rather than misdecode.
+			if (rAddr & 0x80000000) != 0 { return none, "scattered Mach-O relocation unsupported" }
+			var info int64 = u32(data, e + 4)
+			var rSym int = cast(int, info & 0xffffff)
+			var rPcrel int = cast(int, (info >> 24) & 0x1)
+			var rLength int = cast(int, (info >> 25) & 0x3)
+			var rExtern int = cast(int, (info >> 27) & 0x1)
+			var rType int = cast(int, (info >> 28) & 0xf)
+			if rType == ARM64_RELOC_SUBTRACTOR {
+				// A difference's first entry: the symbol subtracted, for the UNSIGNED at the
+				// same address and length that must follow (diffreloc.bn).
+				if haveSub || havePending || rExtern == 0 || rPcrel != 0 {
+					return none, buf.Concat("malformed ARM64_RELOC_SUBTRACTOR in ", path)
+				}
+				subSym = rSym
+				subAddr = rAddr
+				subLen = rLength
+				haveSub = true
+				continue
+			}
+			if haveSub && (rType != ARM64_RELOC_UNSIGNED || rAddr != subAddr || rLength != subLen) {
+				return none, buf.Concat("an ARM64_RELOC_SUBTRACTOR not followed by its UNSIGNED in ", path)
+			}
+			if rType == ARM64_RELOC_ADDEND {
+				// r_symbolnum is a 24-bit signed addend for the next reloc.
+				pending = rSym
+				if pending >= 0x800000 { pending = pending - 0x1000000 }
+				havePending = true
+				continue
+			}
+			if rExtern == 0 {
+				return none,
+					buf.Concat("section-relative Mach-O relocation unsupported in section ", obj.Sections[i].Name)
+			}
+			var addIn int64 = 0
+			if havePending { addIn = cast(int64, pending) }
+			// An UNSIGNED is an absolute word: PC-relative, or with an ADDEND entry (its
+			// addend is the word itself), it is malformed, as ld64 rejects it.
+			if rType == ARM64_RELOC_UNSIGNED && (rPcrel != 0 || havePending) {
+				return none, buf.Concat("malformed ARM64_RELOC_UNSIGNED in ", path)
+			}
+			// A GOT load names the symbol's GOT slot, which holds no addend: an ADDEND entry
+			// before one has nothing to apply to, and is rejected rather than dropped.
+			if havePending &&
+					(rType == ARM64_RELOC_GOT_LOAD_PAGE21 || rType == ARM64_RELOC_GOT_LOAD_PAGEOFF12) {
+				return none, buf.Concat("malformed ARM64_RELOC_GOT_LOAD (with an addend) in ", path)
+			}
+			// UNSIGNED's addend and PAGEOFF12's ADD/load opcode live in this
+			// section's own bytes at the (section-relative) r_address.
+			var kind int = 0
+			var addend int64 = 0
+			var ok bool = false
+			if haveSub {
+				kind = machoDiffKind(rLength)
+				if kind < 0 {
+					return none, buf.Concat("a 1- or 2-byte Mach-O difference is not linked, in ", path)
+				}
+				addend, ok = diffAddend(obj.Sections[i].Data, cast(int, rAddr), kind)
+			} else {
+				kind, addend, ok = machoReloc(rType, rLength, obj.Sections[i].Data, cast(int, rAddr), addIn)
+			}
+			if !ok { return none, buf.Concat("unsupported Mach-O relocation in ", path) }
+			var rel InputReloc
+			rel.SecIndex = i
+			rel.Offset = cast(uint, rAddr)
+			rel.SymIndex = rSym
+			rel.Kind = kind
+			rel.Addend = addend
+			rel.HasSub = haveSub
+			if haveSub { rel.SubSymIndex = subSym }
+			relocs[w] = rel
+			w = w + 1
+			pending = 0
+			havePending = false
+			haveSub = false
+		}
+		if haveSub { return none, buf.Concat("an ARM64_RELOC_SUBTRACTOR without its UNSIGNED in ", path) }
+	}
+	// Exactly-size the reloc slice (w <= totalRel: ADDEND entries emit nothing).
+	var finalRel @[]InputReloc = make_slice(InputReloc, w)
+	for r := 0; r < w; r++ { finalRel[r] = relocs[r] }
+	return finalRel, ""
+}

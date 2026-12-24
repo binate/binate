@@ -1,0 +1,326 @@
+package "pkg/binate/check"
+
+import "pkg/binate/ast"
+import "pkg/binate/token"
+import "pkg/binate/types"
+import "pkg/std/cmp"
+import "pkg/std/containers/table"
+import "pkg/std/hash"
+
+// A field selected on a package variable, or on a field selected so, of one of the package's
+// types not built yet -- a batch's not collected, or a `.bni`'s not resolved, or being so --
+// needs only the declarations it is found through and the field's own type, not the
+// struct's other fields (spec decl.var.type-acyclic): the selection reads the field's type
+// from the declaration holding it (unbuiltFieldType) rather than building the type, so a
+// sibling field whose type reads the selecting variable back (`type T struct { a
+// [len(V)]int8; b [3]int8 }`, `var W T`, `var V [len(W.b)]J`) is no cycle.  A field
+// selected on anything else (an element, a composite literal, a dereference) needs its
+// whole type, built as before.
+
+// A FieldsAlone holds, for a batch or a `.bni`'s build, the fields of its types not built
+// yet whose types are being resolved alone, for a selection or ahead of one (Resolving),
+// and those resolved so and kept (Types) -- and the same for their types resolved along
+// the chain a `len` operand's head reads (ChainsResolving, Chains: fieldHead).
+type FieldsAlone struct {
+	Resolving       @table.Table[@ast.FieldDecl, bool, fieldDeclHasher, fieldDeclEq]
+	Types           @table.Table[@ast.FieldDecl, @types.Type, fieldDeclHasher, fieldDeclEq]
+	ChainsResolving @table.Table[@ast.FieldDecl, bool, fieldDeclHasher, fieldDeclEq]
+	Chains          @table.Table[@ast.FieldDecl, @types.Type, fieldDeclHasher, fieldDeclEq]
+}
+
+// newFieldsAlone returns an empty FieldsAlone.
+func newFieldsAlone() @FieldsAlone {
+	var fa @FieldsAlone = make(FieldsAlone)
+	fa.Resolving = table.NewTable[@ast.FieldDecl, bool, fieldDeclHasher, fieldDeclEq](
+			fieldDeclHasher{}, fieldDeclEq{})
+	fa.Types = table.NewTable[@ast.FieldDecl, @types.Type, fieldDeclHasher, fieldDeclEq](
+			fieldDeclHasher{}, fieldDeclEq{})
+	fa.ChainsResolving = table.NewTable[@ast.FieldDecl, bool, fieldDeclHasher, fieldDeclEq](
+			fieldDeclHasher{}, fieldDeclEq{})
+	fa.Chains = table.NewTable[@ast.FieldDecl, @types.Type, fieldDeclHasher, fieldDeclEq](
+			fieldDeclHasher{}, fieldDeclEq{})
+	return fa
+}
+
+// resolvingOf returns the fields of fa whose types are being resolved alone: along their
+// chains with chain, else in full.
+func (fa @FieldsAlone) resolvingOf(
+		chain bool) @table.Table[@ast.FieldDecl, bool, fieldDeclHasher, fieldDeclEq] {
+	if chain { return fa.ChainsResolving }
+	return fa.Resolving
+}
+
+// fieldsAloneOf returns the FieldsAlone of the declarations being resolved: a `.bni`'s
+// build's, or the batch's while it collects its declarations -- or nil, where the type a
+// selection reads a field from is built, or readied whole (readyMemberBase).
+func fieldsAloneOf(c @Checker) @FieldsAlone {
+	if inBniBuild(c) { return c.BniBuild.Fields }
+	if c.Batch != nil && c.Batch.Collecting { return c.Batch.Fields }
+	return nil
+}
+
+// selectUnbuiltField returns the type the selector e reads on a value of type t, and
+// whether it reads it here: a field of one of the package's types not built yet selected
+// on a package variable or a field of one (unbuiltField), its type read from its
+// declaration (unbuiltFieldType) -- the error type when that cannot be read now.
+func selectUnbuiltField(c @Checker, e @ast.Expr, t @types.Type) (@types.Type, bool) {
+	if e.ConstraintParamID != 0 { return nil, false }
+	fd, holder, konst := unbuiltField(c, t, e.Name, e.X)
+	if fd == nil { return nil, false }
+	ft, waits := unbuiltFieldType(c, holder, fd, e.Pos, false)
+	if waits { return types.TypError(), true }
+	e.FieldSel = true
+	if konst { return types.MakeReadonlyType(ft), true }
+	return ft, true
+}
+
+// unbuiltField returns the declaration of the field name a selector reads on x, a value of
+// type t -- nil for x where the value is a package variable its caller looked up --, the
+// type declaration holding it and whether the path to it is read-only, as
+// selectorFieldBase peels t, where x is a package variable or a field selected on one
+// (fieldSelectedOnVar) and the value whose fields the selector reads is of one of the
+// package's types not built yet, whose declaration gives it that field plainly
+// (fieldDeclIn) through declarations none of them built.  Otherwise -- another value, a
+// type built, a generic's instance, a type of another package, a forward declaration, a
+// type with no such field -- nil, and the selection reads the field from the type, readied
+// (readyMemberBase).
+func unbuiltField(c @Checker, t @types.Type, name *[]readonly char,
+		x @ast.Expr) (@ast.FieldDecl, @ast.Decl, bool) {
+	if fieldsAloneOf(c) == nil || isBlank(name) { return nil, nil, false }
+	if x != nil && !fieldSelectedOnVar(c, x) { return nil, nil, false }
+	p, konst := peelFieldAccessBase(t)
+	var pointed bool = false
+	if p != nil && p.PointerElem() != nil {
+		p, konst = peelFieldAccessBase(p.PointerElem())
+		pointed = true
+	}
+	if p == nil || p.Kind != types.TYP_NAMED || p.Underlying != nil { return nil, nil, false }
+	var d @ast.Decl
+	if inBniBuild(c) {
+		d = bniTypeDeclOf(c, p)
+	} else {
+		d = batchTypeDeclOf(c, p)
+	}
+	if d == nil { return nil, nil, false }
+	return fieldDeclIn(c, d, name, true, pointed, konst)
+}
+
+// fieldDeclIn returns the declaration of the field name a selector reaches by the type
+// declaration d -- of the batch or of the `.bni` being resolved -- read as selectorFieldBase
+// reads a value of d's type: through parentheses, `readonly`, the package's type names and
+// aliases and at most one pointer of either kind (none with pointed: the selector's value
+// crossed one already), to a struct type written in a declaration.  With it, the type
+// declaration holding the struct and whether the path to the field is read-only (konst so
+// far, dropped where a pointer is crossed: readonly is shallow).  Or nil: a generic, a
+// forward declaration, a type of another package, an instance, a type with no field of
+// that name, past maxFieldPathDepth names, or, with unbuilt, a declaration on the way built
+// already, whose type the field is read from.  Past the declaration holding the struct
+// there are only aliases, so the field is found from that declaration alone too.
+func fieldDeclIn(c @Checker, d @ast.Decl, name *[]readonly char, unbuilt bool, pointed bool,
+		konst bool) (@ast.FieldDecl, @ast.Decl, bool) {
+	var holder @ast.Decl = nil
+	for depth := 0; d != nil && depth < maxFieldPathDepth; depth++ {
+		if len(d.TypeParams) > 0 { return nil, nil, false }
+		if !d.IsAlias {
+			if unbuilt && depth > 0 && fieldHolderBuilt(c, d) { return nil, nil, false }
+			holder = d
+		}
+		var te @ast.TypeExpr = d.TypeRef
+		d = nil
+		for te != nil && d == nil {
+			if te.Kind == ast.TEXPR_STRUCT {
+				if holder == nil { return nil, nil, false }
+				for i := 0; i < len(te.Fields); i++ {
+					if types.CharEq(te.Fields[i].Name, name) { return te.Fields[i], holder, konst }
+				}
+				return nil, nil, false
+			}
+			if te.Kind == ast.TEXPR_POINTER || te.Kind == ast.TEXPR_MANAGED {
+				if pointed { return nil, nil, false }
+				pointed = true
+				konst = false
+			} else if te.Kind == ast.TEXPR_CONST {
+				konst = true
+			} else if te.Kind == ast.TEXPR_NAMED && len(te.Pkg) == 0 && len(te.TypeArgs) == 0 {
+				d = fieldTypeDecl(c, te.Name)
+				if d == nil { return nil, nil, false }
+			} else if te.Kind != ast.TEXPR_PAREN {
+				return nil, nil, false
+			}
+			te = te.Base
+		}
+	}
+	return nil, nil, false
+}
+
+// fieldSelectedOnVar reports whether x, what a selector reads a field on, is a package
+// variable of the declarations being resolved (varNamed, not shadowed by a local) or a field
+// selected on one so, through fields alone (`W`, `W.s`).
+func fieldSelectedOnVar(c @Checker, x @ast.Expr) bool {
+	for x.Kind == ast.EXPR_SELECTOR && x.X != nil && x.ConstraintParamID == 0 {
+		x = x.X
+	}
+	return x.Kind == ast.EXPR_IDENT && !shadowedByLocal(c, x.Name) && varNamed(c, x)
+}
+
+// fieldSiteDecl returns the declaration the field fd of the type declaration d is written
+// in, the context its type is resolved in: d, or the alias d is declared through whose type
+// spells the struct holding fd (`type T2 TA`, `type TA = struct { ... }`), followed as
+// fieldDeclIn follows them -- the struct is resolved with that declaration's file's imports.
+func fieldSiteDecl(c @Checker, d @ast.Decl, fd @ast.FieldDecl) @ast.Decl {
+	var at @ast.Decl = d
+	for depth := 0; at != nil && depth < maxFieldPathDepth; depth++ {
+		var te @ast.TypeExpr = at.TypeRef
+		var next @ast.Decl = nil
+		for te != nil && next == nil {
+			if te.Kind == ast.TEXPR_STRUCT {
+				for i := 0; i < len(te.Fields); i++ {
+					if same(te.Fields[i], fd) { return at }
+				}
+				return d
+			}
+			if te.Kind == ast.TEXPR_NAMED {
+				if len(te.Pkg) > 0 || len(te.TypeArgs) > 0 { return d }
+				next = fieldTypeDecl(c, te.Name)
+				if next == nil { return d }
+			} else if te.Kind != ast.TEXPR_POINTER && te.Kind != ast.TEXPR_MANAGED &&
+					te.Kind != ast.TEXPR_CONST && te.Kind != ast.TEXPR_PAREN {
+				return d
+			}
+			te = te.Base
+		}
+		at = next
+	}
+	return d
+}
+
+// fieldTypeDecl returns the type declaration name of the declarations being resolved -- the
+// `.bni`'s, or the batch's -- or nil.
+func fieldTypeDecl(c @Checker, name *[]readonly char) @ast.Decl {
+	if inBniBuild(c) { return bniTypeDeclNamed(c, name) }
+	if c.Batch != nil { return batchTypeDecl(c.Batch, name) }
+	return nil
+}
+
+// fieldHolderBuilt reports whether the type declaration d of the declarations being resolved
+// is built: a `.bni`'s resolved, a batch's collected.
+func fieldHolderBuilt(c @Checker, d @ast.Decl) bool {
+	if inBniBuild(c) { return bniTypeResolved(c, d) }
+	return batchTypeCollected(c, d)
+}
+
+// unbuiltFieldType returns the type of the field fd of the type declaration d, read for a
+// selector at pos (unbuiltField) -- with chain, along the chain a `len` operand's head
+// reads (fieldHead: lenChainType) -- and reports whether it cannot be read now.  One kept
+// is given (with chain, one kept in full too); otherwise, in a `.bni`, whose declarations
+// are not read ahead as a batch's are, the by-name walk reads it ahead on demand
+// (readFieldAloneAhead), as a function's result is (bniChainResult), and one it does not
+// keep is resolved here (resolveFieldAlone).  A field whose type is being resolved alone so
+// already is read in its own type: a cycle, reported as d's (memberNotBuilt).  A chain asked
+// for while the full type is resolved is not: resolving the types the field's array holds
+// may read its length (`b [3]J`, `type J = [len(V)]int8`, `var V [len(W.b)]J`).
+func unbuiltFieldType(c @Checker, d @ast.Decl, fd @ast.FieldDecl, pos token.Pos,
+		chain bool) (@types.Type, bool) {
+	var fa @FieldsAlone = fieldsAloneOf(c)
+	if fa == nil { panic("internal error: a field read alone outside the declarations' resolution") }
+	var t @types.Type = fa.kept(fd, chain)
+	if t != nil { return t, false }
+	if fa.resolvingOf(chain).Has(fd) { return nil, memberNotBuilt(c, d.Name, pos) }
+	if skipDemand(c) { return nil, true }
+	if inBniBuild(c) && fieldKeepsHere(c) {
+		readFieldAloneAhead(c, d, fd, chain)
+		t = fa.kept(fd, chain)
+		if t != nil { return t, false }
+	}
+	return resolveFieldAlone(c, d, fd, chain)
+}
+
+// kept returns the type of the field fd resolved alone and kept -- with chain, one kept
+// along its chain too -- or nil.
+func (fa @FieldsAlone) kept(fd @ast.FieldDecl, chain bool) @types.Type {
+	t, kept := fa.Types.Get(fd)
+	if !kept && chain { t, kept = fa.Chains.Get(fd) }
+	if !kept { return nil }
+	return t
+}
+
+// fieldKeepsHere reports whether a field's type resolved alone here may be kept: not while
+// an instance is built, nor for an instance's identity (resultKeepable).
+func fieldKeepsHere(c @Checker) bool {
+	return !buildingInstances(c) && !c.Generics.Speculative && !c.Generics.DerivingInstanceSig
+}
+
+// resolveFieldAlone resolves the type of the field fd of the type declaration d alone
+// (unbuiltFieldType, finishFieldAlone) -- with chain, along its chain -- where the struct
+// holding fd is written (fieldSiteDecl), as d's resolution resolves it, while marked as
+// being resolved so
+// (FieldsAlone.Resolving, ChainsResolving), and reports whether it cannot be read now: its
+// resolution waits (enterDemandFrame).  It keeps the type unless that, or the resolution read
+// a placeholder, or was made where nothing is kept (fieldKeepsHere).
+func resolveFieldAlone(c @Checker, d @ast.Decl, fd @ast.FieldDecl, chain bool) (@types.Type, bool) {
+	var fa @FieldsAlone = fieldsAloneOf(c)
+	var m placeholderMark = markPlaceholders(c)
+	var bni bool = inBniBuild(c)
+	var saved declContext
+	var bniSaved bniDeclContext
+	var site @ast.Decl = fieldSiteDecl(c, d, fd)
+	if bni {
+		bniSaved = enterBniDecl(c, site)
+	} else {
+		saved = enterPackageDecl(c, site)
+	}
+	var framed bool = enterDemandFrame(c)
+	fa.resolvingOf(chain).Put(fd, true)
+	var t @types.Type = resolveHeadTypeExpr(c, fd.Type, chain)
+	_ = fa.resolvingOf(chain).Remove(fd)
+	var waited bool = leaveDemandFrame(c, framed)
+	if bni {
+		leaveBniDecl(c, bniSaved)
+	} else {
+		leavePackageDecl(c, saved)
+	}
+	if waited {
+		ast.ClearTypeExprAnnotations(fd.Type)
+		return nil, true
+	}
+	if t != nil && !placeholderSince(c, m) && fieldKeepsHere(c) {
+		if chain {
+			fa.Chains.Put(fd, t)
+		} else {
+			fa.Types.Put(fd, t)
+		}
+	}
+	return t, false
+}
+
+// fieldReadResolving reports whether the field owner of the type declaration name, read
+// alone (readFieldAlone) -- with chain, along its chain (readFieldChain) --, has its type
+// being resolved so.
+func fieldReadResolving(c @Checker, name *[]readonly char, owner *[]readonly char,
+		chain bool) bool {
+	var fa @FieldsAlone = fieldsAloneOf(c)
+	if fa == nil { return false }
+	fd, _, _ := fieldDeclIn(c, fieldTypeDecl(c, name), owner, false, false, false)
+	return fd != nil && fa.resolvingOf(chain).Has(fd)
+}
+
+// fieldDeclHasher / fieldDeclEq key the fields read alone by a field declaration's identity.
+type fieldDeclHasher struct {}
+
+impl fieldDeclHasher : hash.Hasher[@ast.FieldDecl]
+
+// Hash hashes a field declaration's address.
+func (h fieldDeclHasher) Hash(k @ast.FieldDecl) uint {
+	var p uint = bit_cast(uint, bit_cast(*uint8, k))
+	return p ^ (p >> 7)
+}
+
+// fieldDeclEq is the identity equality paired with fieldDeclHasher.
+type fieldDeclEq struct {}
+
+impl fieldDeclEq : cmp.Eq[@ast.FieldDecl]
+
+// Equal reports whether a and b are the same field declaration.
+func (e fieldDeclEq) Equal(a @ast.FieldDecl, b @ast.FieldDecl) bool {
+	return same(a, b)
+}

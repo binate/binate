@@ -12,9 +12,10 @@
 # stock Apple-Silicon dev machine — no qemu, no Linux box.
 #
 # Like the ELF runner, this does NOT pre-build a native bnc: it invokes
-# the BUILDER-built gen1 per test.  Local-only by design (not in any CI
-# modeset): Intel-macOS runners are scarce and the axis is already
-# covered in CI by native_aa64 (Mach-O) + native_x64 (ELF).
+# the BUILDER-built gen1 per test.  No push lane runs it (not in any CI
+# modeset): the axis is already covered in CI by native_aa64 (Mach-O) +
+# native_x64 (ELF).  Only the stale-xfail sweep (conformance-xpass.yml)
+# runs it on CI, on an Apple Silicon runner under Rosetta.
 #
 # Required toolchain:
 #   - macOS host (Mach-O executables don't run on Linux)

@@ -361,9 +361,12 @@ INTINT_WHOLE="pkg/binate/types pkg/binate/ir"
 # took 15 s or more there on CI's runners (timed from the job logs; the
 # <pkg>.skip.builder-comp-int-int files) -- they run on every other lane.  A slow
 # test whose name is part of a faster test's name stays, since a skip matches a
-# substring.  Then check's other ~2100 tests need ~95 min on CI's runners, a ~10-min
-# load of check in each part besides, and irgen's ~890 ~20 min (link's ~360 take ~2, so
-# it runs whole, as a light package).  Unsharded, these run whole in the light batch.
+# substring.  A check test no completed CI run timed goes on the list when it takes 0.5 s
+# or more on the single VM, or when its single-VM time, at the ~540x the lane's timed
+# tests show, comes to 15 s or more.  Then check's other ~2,570 tests need ~140 min on
+# CI's runners, a ~10-min load of check in each part besides, and irgen's ~890 ~20 min
+# (link's ~360 take ~2, so it runs whole, as a light package).  Unsharded, these run
+# whole in the light batch.
 INTINT_PARTS="pkg/binate/check:7 pkg/binate/irgen:2"
 # A shard's light packages run in one batch, which first loads all they import: on CI's
 # runners about a minute per 10k lines of that source -- up to ~19 min for one package

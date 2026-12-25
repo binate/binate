@@ -5845,6 +5845,19 @@ impl Bin : Sizer still parked (it does not check)
 > unknown command \":frob\"
 > "
 
+run_repl "import-needs-a-name" \
+"import \"pkg/builtins/testing\"
+import \"pkg/len\"
+import \"pkg/9x\"
+testing.Println(1)
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> <repl>:1:8: import \"pkg/len\" needs a name: its last segment, \"len\", is a keyword; give the import one (\`import name \"pkg/len\"\`)
+> <repl>:1:8: import \"pkg/9x\" needs a name: its last segment, \"9x\", is not an identifier; give the import one (\`import name \"pkg/9x\"\`)
+> 1
+> "
+
 # --- Setup-error case: a type error in the loaded module surfaces
 # as a NewReplSession error VALUE that the CLI shell prints
 # and exits on, BEFORE the banner/prompt.  Pins errors-as-values

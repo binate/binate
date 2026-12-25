@@ -9,8 +9,8 @@
 #   - prog.dSYM exists;
 #   - a breakpoint on a source line resolves to an address at that line;
 #   - stopped on the function's first statement's line, and stopped by a breakpoint on
-#     the function (by its linkage name: lldb finds no function by the debug name
-#     `main.add`), lldb reads the function's parameters, a struct one included: the
+#     the function (by its linkage name, and by its own name `add` in the program's
+#     module), lldb reads the function's parameters, a struct one included: the
 #     setup of their frame slots comes before the first location in the function;
 #   - at -O1, a breakpoint on a function whose first statement is an `if` stops on the
 #     `if`'s line, the struct parameter readable: the branch carries its statement's line;
@@ -91,7 +91,7 @@ fi
 
 # Running: stopped at add's first statement, or on add itself, the parameters hold
 # their arguments.
-for bp in "-f main.bn -l $LINE" "-n bn_F1_4_main1_3_add"; do
+for bp in "-f main.bn -l $LINE" "-n bn_F1_4_main1_3_add" "-s prog -n add"; do
     lldb -b -o "breakpoint set $bp" -o run -o "frame variable first second p" -o kill \
             "$PROG" > "$TMP/run.log" 2>&1 || true
     if ! grep -q "first = 1234" "$TMP/run.log" || ! grep -q "second = 4321" "$TMP/run.log" ||

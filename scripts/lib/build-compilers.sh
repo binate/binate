@@ -28,6 +28,8 @@
 # session needs to find ITS OWN compiler.  cleanup_compilers removes the
 # whole session dir.
 
+. "$BINATE_DIR/scripts/lib/build-cache.sh"
+
 # _COMPILERS_DIR is the per-runner_setup session directory; lazily created
 # on first use and reused for every gen1/gen2/interp binary + build dir.
 #
@@ -86,6 +88,10 @@ build_gen1() {
     _ensure_compilers_dir
     GEN1_COMPILER="$_COMPILERS_DIR/gen1_compiler"
     GEN1_BUILD_DIR="$(_new_build_dir)"
+    # Under BINATE_BUILD_CACHE a gen1 built already from this tree is copied instead
+    # (scripts/lib/build-cache.sh).
+    _gen1_key="$(build_cache_key gen1 0 "" "")"
+    if build_cache_fetch "$_gen1_key" "$GEN1_COMPILER"; then return 0; fi
     echo "Building gen1 compiler (-O2)..."
     builder="$(_resolve_builder)"
     blib="$(_resolve_builder_lib)"
@@ -122,6 +128,7 @@ build_gen1() {
         echo "$build_out"
         exit 1
     fi
+    build_cache_store "$_gen1_key" "$GEN1_COMPILER"
     echo "Gen1 compiler ready: $GEN1_COMPILER"
 }
 
@@ -223,6 +230,11 @@ build_interp() {
     _ensure_compilers_dir
     COMPILED_INTERP="$_COMPILERS_DIR/compiled_interp"
     INTERP_BUILD_DIR="$(_new_build_dir)"
+    _interp_key="$(build_cache_key interp 0 "" "$compiler")"
+    if build_cache_fetch "$_interp_key" "$COMPILED_INTERP"; then
+        _set_bni_pass_flags "$compiler"
+        return 0
+    fi
     echo "Building compiled interpreter (-O2)..."
     build_out=$("$compiler" -I "$("$BINATE_DIR/scripts/binate-paths.sh" --iface --base "$BINATE_DIR")" -L "$("$BINATE_DIR/scripts/binate-paths.sh" --impl --base "$BINATE_DIR")" -O2 --build-dir "$INTERP_BUILD_DIR" -o "$COMPILED_INTERP" "$BINATE_DIR/cmd/bni" 2>&1)
     if [ ! -x "$COMPILED_INTERP" ]; then
@@ -230,6 +242,7 @@ build_interp() {
         echo "$build_out"
         exit 1
     fi
+    build_cache_store "$_interp_key" "$COMPILED_INTERP"
     echo "Compiled interpreter ready: $COMPILED_INTERP"
     _set_bni_pass_flags "$compiler"
 }

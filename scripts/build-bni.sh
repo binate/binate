@@ -99,6 +99,12 @@ if [ "$BNC_GIVEN" = 1 ]; then
     fi
 fi
 
+# Under BINATE_BUILD_CACHE (scripts/lib/build-cache.sh) a bni built already from this
+# tree, with these flags, is copied instead of built again.
+. "$BINATE_DIR/scripts/lib/build-cache.sh"
+CACHE_KEY="$(build_cache_key bni "$DEBUG" "$TARGET" "${GIVEN_BNC:-}")"
+if build_cache_fetch "$CACHE_KEY" "$OUT"; then exit 0; fi
+
 BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/binate_build_XXXXXX")"
 trap 'rm -rf "$BUILD_DIR"' EXIT
 
@@ -152,6 +158,8 @@ TARGET_OPT=""
     ${DBG_FLAG:+$DBG_FLAG} \
     -o "$OUT" \
     "$BINATE_DIR/cmd/bni"
+
+build_cache_store "$CACHE_KEY" "$OUT"
 
 echo
 echo "Built: $OUT"

@@ -5815,7 +5815,8 @@ testing.Println(yl.a)
 # never check -- `impl Bin`, Size having a pointer receiver -- holds the others no
 # longer: the group the method's conversion makes, waiting on either impl, is checked
 # again without it, and the rest resolve.  It stays parked, failing, until `:drop` drops
-# it.  A name nothing parked goes by and an unknown command are errors. ---
+# it.  A name nothing parked goes by and an unknown command are errors, and a command
+# takes its line, its brackets balanced or not. ---
 run_repl "drop-parked-impl" \
 "import \"pkg/builtins/testing\"
 interface Sizer { Size() int }
@@ -5828,6 +5829,7 @@ var s *Sizer = &bb
 :drop impl Bin : Sizer
 testing.Println(s.Size())
 :drop s
+:drop s(
 :frob
 " \
 "$BANNER
@@ -5842,6 +5844,7 @@ impl Bin : Sizer still parked (it does not check)
 > > impl Bin : Sizer dropped
 > 5
 > no parked declaration is named s
+> no parked declaration is named s(
 > unknown command \":frob\"
 > "
 

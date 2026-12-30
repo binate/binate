@@ -5848,6 +5848,22 @@ impl Bin : Sizer still parked (it does not check)
 > unknown command \":frob\"
 > "
 
+# --- A line that leaves a block comment open goes on in the next: code, and a command
+# whose line the comment begins on. ---
+run_repl "open-block-comment" \
+"import \"pkg/builtins/testing\"
+var x int = 1 /* a
+b */
+testing.Println(x)
+:drop x /* a
+b */
+" \
+"$BANNER
+> package pkg/builtins/testing loaded
+> ... > 1
+> ... no parked declaration is named x
+> "
+
 run_repl "import-needs-a-name" \
 "import \"pkg/builtins/testing\"
 import \"pkg/len\"

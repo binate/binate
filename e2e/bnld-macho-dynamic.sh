@@ -382,14 +382,19 @@ EOF
     # tlvc: clang's thread-local variables, in __thread_data (tv, initially 5) and __thread_bss
     # (tz), reached through their descriptors.  main sets its copies to 6 and 1, and a second
     # thread changes its own, from the template's 5 and 0, to 15 and 3 and returns their sum;
-    # main exits 42 iff its copies kept 6 and 1 and the thread returned 18.
+    # main exits 42 iff its copies kept 6 and 1 and the thread returned 18.  The two pthread
+    # functions are declared in the source, not through <pthread.h>: clang compiling for macOS
+    # on a Linux host reads the host's headers, which do not build for that target.  (A
+    # pthread_t is a pointer on macOS.)
     cat > "$TMP/tlvc.c" <<'EOF'
-#include <pthread.h>
+typedef struct opaque_pthread *thread_ref;
+int pthread_create(thread_ref *, const void *, void *(*)(void *), void *);
+int pthread_join(thread_ref, void **);
 __thread int tv = 5;
 __thread int tz;
 static void *th(void *a) { (void)a; tv += 10; tz = 3; return (void *)(long)(tv + tz); }
 int main(void) {
-    pthread_t t;
+    thread_ref t;
     void *r;
     tv += 1;
     tz = 1;

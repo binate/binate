@@ -3,8 +3,9 @@
 # enforces when CONF_MAX_RSS_MB / CONF_MAX_SECONDS are set: a command within its budgets runs to
 # its end, its output and status kept; one with a process -- a child included -- resident past
 # the memory budget, or running past the time budget, is killed, guard_run returning 125 and its
-# report naming the budget.  A tree that keeps starting children is all killed, a termination
-# of guard_run kills its tree, and a budget that is not a whole number is an error.
+# report naming the budget.  A tree that keeps starting children is all killed, and so is one
+# killed slowly.  A termination of guard_run kills its tree.  A budget that is not a whole
+# number is an error.
 #
 # Exit 0 on full pass; non-zero with diagnostics on failure.
 
@@ -94,6 +95,42 @@ took=$(( $(date +%s) - start ))
 ok=no
 [ "$rc" -eq 125 ] && [ "$took" -lt 7 ] && ok=yes
 check "a-forking-tree-is-all-killed" "$ok" "status $rc after ${took}s"
+
+# A tree killed slowly -- `kill` here pauses after a KILL list's first process, the tree's root --
+# is still all killed: guard_run, its root gone, does not cut the watcher's kill short.  A process
+# the watcher stopped and had not killed yet would stay stopped, holding guard_run's output open
+# (a `$(...)` around it would wait for good), so the output goes to a file and the tree's
+# processes (their pids in slow.pids) are looked at, each stopped one counted and killed -- only
+# those: one the watcher killed has a free pid, which another process may have taken.
+GUARD_MAX_RSS_MB=""
+GUARD_MAX_SECONDS=1
+: > "$TMP/slow.pids"
+rc=0
+(
+    kill() {
+        if [ "$1" = -KILL ] && [ $# -gt 2 ]; then
+            command kill -KILL "$2" 2>/dev/null
+            sleep 1
+            shift 2
+            set -- -KILL "$@"
+        fi
+        command kill "$@"
+    }
+    guard_run sh -c 'for i in 1 2 3; do sleep 41 & echo $! >> "$1"; done; wait' sh \
+        "$TMP/slow.pids" > "$TMP/slow.out" 2>&1
+) || rc=$?
+left=0
+n=0
+for p in $(cat "$TMP/slow.pids"); do
+    n=$((n + 1))
+    if ps -o stat= -p "$p" 2>/dev/null | grep -q '^T'; then
+        left=$((left + 1))
+        kill -KILL "$p" 2>/dev/null
+    fi
+done
+ok=no
+[ "$rc" -eq 125 ] && [ "$left" -eq 0 ] && [ "$n" -eq 3 ] && ok=yes
+check "a-tree-killed-slowly-is-all-killed" "$ok" "status $rc, $left of $n processes left stopped"
 
 # guard_run terminated: its trap kills the tree (a `sleep 47` no longer runs).
 GUARD_MAX_RSS_MB=""

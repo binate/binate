@@ -71,6 +71,18 @@ guard_kill_tree() {
     kill -KILL $_gk_all 2>/dev/null || :
 }
 
+# guard_watch_kill writes why (its second argument) to $GUARD_REPORT and kills the tree of root
+# (its first; guard_kill_tree), ignoring a termination from here on.  guard_run terminates the
+# watcher as soon as root ends, and root is killed first: cut short there, the kill would leave
+# the rest of the tree stopped for good -- and a stopped process holding guard_run's output open
+# makes a reader of that output wait for good.  guard_run waits for the watcher, so it returns
+# once the whole tree is killed.
+guard_watch_kill() {
+    trap '' TERM
+    echo "$2" > "$GUARD_REPORT"
+    guard_kill_tree "$1"
+}
+
 # guard_watch watches root (see guard_run) until it ends or breaks a budget.
 guard_watch() {
     _gw_root="$1"
@@ -79,17 +91,15 @@ guard_watch() {
         sleep 1
         if [ -n "${GUARD_MAX_SECONDS:-}" ] &&
                 [ $(( $(date +%s) - _gw_start )) -gt "$GUARD_MAX_SECONDS" ]; then
-            echo "time budget: still running after $GUARD_MAX_SECONDS s" > "$GUARD_REPORT"
-            guard_kill_tree "$_gw_root"
+            guard_watch_kill "$_gw_root" "time budget: still running after $GUARD_MAX_SECONDS s"
             return
         fi
         if [ -n "${GUARD_MAX_RSS_MB:-}" ]; then
             _gw_top=$(ps -A -o pid= -o ppid= 2>/dev/null | guard_tree_pids "$_gw_root" | guard_largest)
             set -- $_gw_top
             if [ $# -eq 3 ] && [ $(( $1 / 1024 )) -gt "$GUARD_MAX_RSS_MB" ]; then
-                echo "memory budget: ${3##*/} (pid $2) at $(( $1 / 1024 )) MB > $GUARD_MAX_RSS_MB MB" \
-                    > "$GUARD_REPORT"
-                guard_kill_tree "$_gw_root"
+                guard_watch_kill "$_gw_root" \
+                    "memory budget: ${3##*/} (pid $2) at $(( $1 / 1024 )) MB > $GUARD_MAX_RSS_MB MB"
                 return
             fi
         fi
@@ -136,6 +146,8 @@ guard_run() {
     wait "$_gr_pid" 2>/dev/null
     _gr_rc=$?
     trap - INT TERM
+    # A watcher still watching ends here; one killing the tree ignores this and is waited for
+    # (guard_watch_kill).
     kill "$_gr_watch" 2>/dev/null
     wait "$_gr_watch" 2>/dev/null
     if [ -s "$GUARD_REPORT" ]; then return 125; fi

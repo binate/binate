@@ -96,6 +96,9 @@ class _Cursor:
         elif t == "N":
             self.idents()
             self.ident()
+        elif t == "B":
+            # A back-reference to a TypeArg written in full earlier in the list.
+            self.count()
         else:
             raise ValueError
 

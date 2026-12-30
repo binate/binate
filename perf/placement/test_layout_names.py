@@ -40,6 +40,8 @@ class BinateFuncTest(unittest.TestCase):
                 "pkg/std/containers/vec",
             "bn_I1_1_p1_g2_fp1_N0_3_intr0_a4_N0_5_uint8": "p",
             "bn_I1_1_p1_g1_S2_1_aN0_3_int1_bN0_4_bool": "p",
+            "bn_I1_1_p1_g2_N0_3_intB0_": "p",
+            "bn_I1_1_p1_g1_gp1_N0_3_intr1_B1_": "p",
             "bn_entry": "main", "bn_init": "main",
         }
         for name, pkg in cases.items():

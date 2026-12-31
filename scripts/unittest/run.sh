@@ -42,6 +42,15 @@
 #   e.g. scripts/unittest/pkg-codegen.skip.builder-comp-int-int
 #   Contents are a name substring; matching Test* functions are
 #   skipped via `--skip` to the runner.
+#
+# Per-test allow-list (the bni-based modes, *-int, only):
+#   scripts/unittest/<pkg-with-slashes-replaced-by-dashes>.only.<mode>
+#   e.g. scripts/unittest/pkg-binate-check.only.builder-comp-int-int
+#   Contents are names, one a line (a line starting with # is a comment), passed as
+#   `--only` to the runner: a Test* function, and the package runs only the functions
+#   listed, or a test file (`<name>_test.bn`), and it loads only the test files listed.
+#   Names are exact, and one the package has no test or file of fails it.  A .skip
+#   still applies to a listed test.
 
 # Parse flags
 VERBOSE=0
@@ -164,6 +173,12 @@ if [ -z "$MODE" ]; then
     echo "  functions are skipped (passed as --skip to the"
     echo "  runner).  Honored by bni-based runners (builder-comp-int,"
     echo "  builder-comp-int-int, builder-comp-comp-int)."
+    echo ""
+    echo "Per-test allow-list: scripts/unittest/<pkg-path>.only.<mode>"
+    echo "  Names, one a line, passed as --only to the runner: Test*"
+    echo "  functions the package runs alone, and _test.bn files it"
+    echo "  loads alone (exact names; one it lacks fails it).  The"
+    echo "  bni-based modes (*-int) only."
     exit 1
 fi
 shift
@@ -329,7 +344,8 @@ failures=""
 #     reason: the rest of asm/*, cmd/bnc, format, interp, repl.
 # An unsharded run (SHARD_COUNT=0) runs the subset full in one batch.  Off under
 # --check-xpass (which needs the per-package XPASS detection path).  BATCH_*_SKIPS
-# accumulate package-qualified skip patterns (pkg:pattern) for their batch.
+# accumulate package-qualified skip patterns (pkg:pattern) for their batch, and
+# BATCH_*_ONLY their packages' .only lists (pkg:Name).
 BATCH_MODE=0
 if [ "$CHECK_XPASS" -eq 0 ]; then
     case "$MODE" in *-int-int) BATCH_MODE=1 ;; esac
@@ -353,21 +369,21 @@ INTINT_WHOLE="pkg/binate/types pkg/binate/ir"
 # shard of its own, as an invocation of its own (cmd/bni --test --shard-index j
 # --shard-count K).  The parts take shards in order from a counter of their own
 # (part_pos), so no two land on one shard while the counts sum to at most the shard
-# count, and each costs one extra load on its shard only.  The check tests that
-# drive the checker to one of its limits (a 4096-instance build, a 128-deep chain)
-# take minutes to hours each under the double VM, ~200x the single VM, so this lane
-# skips them (pkg-binate-check.skip.builder-comp-int-int: each one taking 0.5 s or
-# more on the single VM).  It also skips, in every package it runs, each test that
-# took 15 s or more there on CI's runners (timed from the job logs; the
-# <pkg>.skip.builder-comp-int-int files) -- they run on every other lane.  A slow
-# test whose name is part of a faster test's name stays, since a skip matches a
-# substring.  A check test no completed CI run timed goes on the list when it takes 0.5 s
-# or more on the single VM, or when its single-VM time, at the ~540x the lane's timed
-# tests show, comes to 15 s or more.  Then check's other ~2,570 tests need ~140 min on
-# CI's runners, a ~10-min load of check in each part besides, and irgen's ~890 ~20 min
-# (link's ~360 take ~2, so it runs whole, as a light package).  Unsharded, these run
-# whole in the light batch.
-INTINT_PARTS="pkg/binate/check:7 pkg/binate/irgen:2"
+# count, and each costs one extra load on its shard only.  This lane skips, in every
+# package it runs, each test that took 15 s or more there on CI's runners (timed from
+# the job logs; the <pkg>.skip.builder-comp-int-int files) -- they run on every other
+# lane.  A slow test whose name is part of a faster test's name stays, since a skip
+# matches a substring.  check runs here from a fixed list instead
+# (pkg-binate-check.only.builder-comp-int-int): its whole suite would take hours, and
+# loading all its test files is ~8 min of a part's ~19-min load on CI's runners, both
+# growing with the suite.  The list names 50 test files, which a part loads alone (no
+# helper they use is in a test file left out), and 797 of their tests that took under
+# 15 s here: ~20 min of tests in all, ~22 min a part with its load.  A new check test
+# runs on this lane only once it is listed; scripts/hygiene/unittest-only-lists.sh
+# checks that each listed name is in the package and that no listed file uses one left
+# out.  irgen's ~890 tests take ~20 min (link's ~360 take ~2, so it runs whole, as a
+# light package).  Unsharded, these run whole in the light batch.
+INTINT_PARTS="pkg/binate/check:2 pkg/binate/irgen:2"
 # A shard's light packages run in one batch, which first loads all they import: on CI's
 # runners about a minute per 10k lines of that source -- up to ~19 min for one package
 # here (cmd/bni, cmd/bnld and native import ~170-180k lines each), much of it shared
@@ -383,7 +399,7 @@ INTINT_PARTS="pkg/binate/check:7 pkg/binate/irgen:2"
 # goes to the shard (of those with no part, when there are any) whose parts and light
 # packages so far cost least (ties: the lowest index); every shard computes the same
 # assignment and keeps its own share.
-INTINT_PART_COST="pkg/binate/check:25 pkg/binate/irgen:25"
+INTINT_PART_COST="pkg/binate/check:22 pkg/binate/irgen:25"
 INTINT_LIGHT_COST="cmd/bni:19 cmd/bnld:18 pkg/binate/native:17 pkg/binate/iropt:13
 pkg/binate/link:12 pkg/binate/native/fold:12 pkg/binate/irgather:11
 pkg/binate/native/blockplan:10 pkg/binate/optflags:10 pkg/binate/native/callconv:10
@@ -399,8 +415,10 @@ INTINT_LIGHT_CANDS=""
 part_pos=0
 BATCH_PART_PKGS=""
 BATCH_PART_SKIPS=""
+BATCH_PART_ONLY=""
 BATCH_LIGHT_PKGS=""
 BATCH_LIGHT_SKIPS=""
+BATCH_LIGHT_ONLY=""
 
 # Counter for the shard's modulo selection.  Incremented for every
 # package that survives the substring filter (i.e. would have been
@@ -462,6 +480,14 @@ for pkg in $PACKAGES; do
                 b_pkg_skips="$b_pkg_skips,$pkg:$b_pat"
             done
         fi
+        # Its .only allow-list (one test name a line), qualified the same way.
+        b_of="$SCRIPT_DIR/${xfail_key}.only.${MODE}"
+        b_pkg_only=""
+        if [ -f "$b_of" ]; then
+            for b_name in $(grep -v '^#' "$b_of"); do
+                b_pkg_only="$b_pkg_only,$pkg:$b_name"
+            done
+        fi
         # int-int representative subset: the double-VM lane runs only the
         # INTINT_WHOLE set and the cheap (non-.split.vm) packages, each whole on
         # one shard, and the INTINT_PARTS packages in parts.  Every OTHER
@@ -496,6 +522,7 @@ for pkg in $PACKAGES; do
             fi
             BATCH_LIGHT_PKGS="$BATCH_LIGHT_PKGS $pkg"
             BATCH_LIGHT_SKIPS="$BATCH_LIGHT_SKIPS$b_pkg_skips"
+            BATCH_LIGHT_ONLY="$BATCH_LIGHT_ONLY$b_pkg_only"
             continue
         fi
         if [ "$b_parts" -gt 0 ]; then
@@ -506,6 +533,7 @@ for pkg in $PACKAGES; do
                 if [ $((part_pos % SHARD_COUNT)) -eq $((SHARD_IDX - 1)) ]; then
                     BATCH_PART_PKGS="$BATCH_PART_PKGS $pkg:$b_pj:$b_parts"
                     BATCH_PART_SKIPS="$BATCH_PART_SKIPS$b_pkg_skips"
+                    BATCH_PART_ONLY="$BATCH_PART_ONLY$b_pkg_only"
                 fi
                 b_k=$((part_pos % SHARD_COUNT + 1))
                 eval "b_load_$b_k=\$((\${b_load_$b_k:-0} + b_pcost))"
@@ -520,10 +548,10 @@ for pkg in $PACKAGES; do
             pkgskipped=$((pkgskipped + 1)); continue
         fi
         # A cheap package or an INTINT_WHOLE one: package-shard — it runs whole on ONE
-        # shard, chosen by cost after the loop (INTINT_LIGHT_COST), with its skips
-        # beside it.
+        # shard, chosen by cost after the loop (INTINT_LIGHT_COST), with its skips and
+        # allow-list beside it.
         INTINT_LIGHT_CANDS="$INTINT_LIGHT_CANDS
-$(intint_cost "$INTINT_LIGHT_COST" "$pkg") $pkg|$b_pkg_skips"
+$(intint_cost "$INTINT_LIGHT_COST" "$pkg") $pkg|$b_pkg_skips|$b_pkg_only"
         continue
     fi
 
@@ -662,6 +690,29 @@ $(intint_cost "$INTINT_LIGHT_COST" "$pkg") $pkg|$b_pkg_skips"
     fi
     export SKIP_FILTER
 
+    # Per-test allow-list file: <pkg-key>.only.<mode>, one test name a line, passed
+    # as pkg:Name parts in --only by the bni-based runners (builder-comp-int,
+    # builder-comp-int-int, builder-comp-comp-int).  In any other mode the package
+    # fails here, rather than run the tests its list leaves out.
+    only_file="$SCRIPT_DIR/${xfail_key}.only.${MODE}"
+    ONLY_FILTER=""
+    if [ -f "$only_file" ]; then
+        case "$MODE" in
+            *-int) : ;;
+            *)
+                echo ""
+                echo "FAIL: $pkg ($only_file: a .only list needs a bni-based mode, *-int)"
+                failed=$((failed + 1))
+                failures="$failures $pkg"
+                continue ;;
+        esac
+        for o_name in $(grep -v '^#' "$only_file"); do
+            ONLY_FILTER="$ONLY_FILTER,$pkg:$o_name"
+        done
+        ONLY_FILTER="${ONLY_FILTER#,}"
+    fi
+    export ONLY_FILTER
+
     # Run tests with timing
     start_time=$(date +%s)
     if [ "$VERBOSE" -eq 1 ]; then echo "STARTING: $pkg"; fi
@@ -745,8 +796,10 @@ if [ "$BATCH_MODE" -eq 1 ] && [ "$SHARD_COUNT" -gt 0 ] && [ -n "$INTINT_LIGHT_CA
         done
         eval "b_load_$b_best=\$((b_best_load + b_cost))"
         if [ "$b_best" -eq "$SHARD_IDX" ]; then
+            b_rest="${b_entry#*|}"
             BATCH_LIGHT_PKGS="$BATCH_LIGHT_PKGS ${b_entry%%|*}"
-            BATCH_LIGHT_SKIPS="$BATCH_LIGHT_SKIPS${b_entry#*|}"
+            BATCH_LIGHT_SKIPS="$BATCH_LIGHT_SKIPS${b_rest%%|*}"
+            BATCH_LIGHT_ONLY="$BATCH_LIGHT_ONLY${b_rest#*|}"
         fi
     done <<EOF
 $b_sorted
@@ -771,9 +824,9 @@ if [ "$BATCH_MODE" -eq 1 ] && { [ -n "$BATCH_LIGHT_PKGS" ] || [ -n "$BATCH_PART_
     b_kills=0
     emit_batch() {
         if [ "$VERBOSE" -eq 1 ]; then
-            guard_pkg_run runner_test_batch "$1" "$2" "$3" "$4" "$5" 2>&1 | tee -a "$b_tmp"
+            guard_pkg_run runner_test_batch "$1" "$2" "$3" "$4" "$5" "$6" 2>&1 | tee -a "$b_tmp"
         else
-            guard_pkg_run runner_test_batch "$1" "$2" "$3" "$4" "$5" >> "$b_tmp" 2>&1
+            guard_pkg_run runner_test_batch "$1" "$2" "$3" "$4" "$5" "$6" >> "$b_tmp" 2>&1
         fi
         b_killed=$(guard_reason)
         if [ -n "$b_killed" ]; then
@@ -785,7 +838,7 @@ if [ "$BATCH_MODE" -eq 1 ] && { [ -n "$BATCH_LIGHT_PKGS" ] || [ -n "$BATCH_PART_
     if [ -n "$BATCH_LIGHT_PKGS" ]; then
         b_ln=$(echo $BATCH_LIGHT_PKGS | wc -w | tr -d ' ')
         if [ "$VERBOSE" -eq 1 ]; then echo "STARTING (batched light/full): $b_ln packages"; fi
-        emit_batch "$BATCH_LIGHT_PKGS" "${BATCH_LIGHT_SKIPS#,}" 0
+        emit_batch "$BATCH_LIGHT_PKGS" "${BATCH_LIGHT_SKIPS#,}" "${BATCH_LIGHT_ONLY#,}" 0
     fi
     # Each part (pkg:j:K) of a package split into parts runs on its own.
     b_part_names=""
@@ -793,7 +846,8 @@ if [ "$BATCH_MODE" -eq 1 ] && { [ -n "$BATCH_LIGHT_PKGS" ] || [ -n "$BATCH_PART_
         b_ppkg="${b_part%%:*}"
         b_prest="${b_part#*:}"
         if [ "$VERBOSE" -eq 1 ]; then echo "STARTING (batched part ${b_prest%%:*}-of-${b_prest#*:}): $b_ppkg"; fi
-        emit_batch "$b_ppkg" "${BATCH_PART_SKIPS#,}" part "${b_prest%%:*}" "${b_prest#*:}"
+        emit_batch "$b_ppkg" "${BATCH_PART_SKIPS#,}" "${BATCH_PART_ONLY#,}" part "${b_prest%%:*}" \
+            "${b_prest#*:}"
         b_part_names="$b_part_names $b_ppkg"
     done
     b_elapsed=$(( $(date +%s) - b_start ))

@@ -66,6 +66,10 @@ Example: `scripts/unittest/pkg-vm.xfail.builder-comp-comp-int` with contents des
 
 `scripts/unittest/<pkg-path>.xfail.all` marks a package as expected to fail in **every** mode — one marker instead of one `.xfail.<mode>` per mode. A mode-specific `.xfail.<mode>` takes precedence. ("all" here means every mode, not the `scripts/modesets/all` set, which omits `native_x64_darwin`.)
 
+## Per-Test Allow-Lists (only)
+
+`scripts/unittest/<pkg-path>.only.<mode>` lists, one name a line (a line starting with `#` is a comment), the `Test*` functions a package runs in that mode and the test files (`<name>_test.bn`) it loads for them.  The bni-based modes (`*-int`) pass the names to `bni --test --only`, which runs only the functions listed and loads only the test files listed, by exact name, and fails the package on a name it has no test or file of; a `.only` file in any other mode fails the package.  The double-VM lane runs `pkg/binate/check` from one, so a new check test runs there only once it is added to `pkg-binate-check.only.builder-comp-int-int`, and a test file only with every test file whose helpers it uses.  Hygiene's `unittest-only-lists` check holds each list to its package: every name is a test file of it, or a `Test*` function of the file it is listed under, and no listed file uses a declaration of a test file left out.
+
 ## Package Discovery
 
 The runner automatically discovers all packages with `*_test.bn` files under `pkg/` and `cmd/`. No manual registration needed.

@@ -333,9 +333,9 @@ failures=""
 # impls on EVERY shard — a per-shard-CONSTANT floor no shard count can reduce.  So
 # the batch runs a REPRESENTATIVE SUBSET (see the classification loop below):
 #   - CHEAP packages (not .split.vm) and the INTINT_WHOLE representative set
-#     (types, ir): PACKAGE-sharded — each assigned to ONE shard by its cost
-#     (INTINT_LIGHT_COST), running its FULL tests there.  Collected into
-#     BATCH_LIGHT_PKGS.
+#     (types, ir): PACKAGE-sharded — each assigned to ONE shard, with its group
+#     (INTINT_LIGHT_GROUPS), by cost (INTINT_LIGHT_COST), running its FULL tests
+#     there.  Collected into BATCH_LIGHT_PKGS.
 #   - Other .split.vm packages (native/* backends, asm/*, lint/bnlint/bnfmt,
 #     parser, irdata): SKIPPED here — priciest at double-VM, covered by the
 #     single-VM / native lanes.  (Running ALL ~15 heavies was a ~16-min/shard load
@@ -381,29 +381,47 @@ INTINT_WHOLE="pkg/binate/types pkg/binate/ir"
 # 15 s here: ~20 min of tests in all, ~22 min a part with its load.  A new check test
 # runs on this lane only once it is listed; scripts/hygiene/unittest-only-lists.sh
 # checks that each listed name is in the package and that no listed file uses one left
-# out.  irgen's ~890 tests take ~20 min (link's ~360 take ~2, so it runs whole, as a
-# light package).  Unsharded, these run whole in the light batch.
+# out.  irgen's ~920 tests take ~22 min, past what one shard holds beside its ~20-min
+# load; link's ~530 take ~16, which one shard holds beside its load, so it runs whole,
+# as a light package.  Unsharded, these run whole in the light batch.
 INTINT_PARTS="pkg/binate/check:2 pkg/binate/irgen:2"
-# A shard's light packages run in one batch, which first loads all they import: on CI's
-# runners about a minute per 10k lines of that source -- up to ~19 min for one package
-# here (cmd/bni, cmd/bnld and native import ~170-180k lines each), much of it shared
-# between them (cmd/bnld's imports hold cmd/bni's; all of them import ~280k lines).  On
-# a shard that runs a part, that is a second load for a few minutes of tests, so the
-# light packages go only to the shards that run no part, when there are any.  Among
-# those they go by their cost, so that none carries more than its share:
-# INTINT_LIGHT_COST is a light package's time run alone on the lane, its load and its
-# tests, in minutes on CI's runners (from the job logs, or from the size of its imports
-# for a package that shared its load there), 1 for a package not listed;
-# INTINT_PART_COST is a part's, which counts only when every shard runs a part.
-# After the loop, each light package in turn -- the costliest first, ties by name --
-# goes to the shard (of those with no part, when there are any) whose parts and light
-# packages so far cost least (ties: the lowest index); every shard computes the same
-# assignment and keeps its own share.
-INTINT_PART_COST="pkg/binate/check:22 pkg/binate/irgen:25"
-INTINT_LIGHT_COST="cmd/bni:19 cmd/bnld:18 pkg/binate/native:17 pkg/binate/iropt:13
-pkg/binate/link:12 pkg/binate/native/fold:12 pkg/binate/irgather:11
-pkg/binate/native/blockplan:10 pkg/binate/optflags:10 pkg/binate/native/callconv:10
-pkg/binate/ir:8 pkg/binate/irbuild:8 cmd/bnas:6 pkg/binate/native/strength:2"
+# A shard's light packages run in one batch, which first loads all they import, and most
+# of that is shared: bni loads cmd/bni's imports, or pkg/binate/native's, in about half
+# the time all the light packages' take, and pkg/binate/link's in about a quarter.  So
+# the light packages that take several minutes or more to load on their own run with
+# the stack they load, as a group (INTINT_LIGHT_GROUPS: a `name:` word, the name a
+# shell name, then the group's packages), and the others, which load in a minute or
+# two, go by their cost alone; a new light package slow to load on its own joins the
+# group of the stack it loads.  On a shard that runs a part, a light batch is a second
+# load for a few minutes of tests, so the groups and packages go only to the shards that
+# run no part, when there are any.  Among those they go by their cost, so that none
+# carries more than its share: INTINT_LIGHT_COST is a group's or a package's time on
+# the lane, its load and its tests, in minutes on a typical one of CI's runners, 1 for
+# one not listed -- a group's tests from the job logs, and its load from bni's native
+# load of the group, scaled by the light shards' loads in the job logs against theirs.
+# INTINT_PART_COST is a part's, from the job logs, which counts only when every shard
+# runs a part.  After the loop, each group or package in turn -- the costliest first,
+# ties by name -- goes to the shard (of those with no part, when there are any) whose
+# parts, groups and packages so far cost least (ties: the lowest index); every shard
+# computes the same assignment and keeps its own share.
+INTINT_PART_COST="pkg/binate/check:25 pkg/binate/irgen:32"
+INTINT_LIGHT_GROUPS="bni: cmd/bni cmd/bnld
+native: pkg/binate/native pkg/binate/iropt pkg/binate/native/blockplan pkg/binate/optflags
+pkg/binate/native/fold pkg/binate/native/callconv pkg/binate/native/inplace
+pkg/binate/irbuild pkg/binate/irgather pkg/binate/ir pkg/binate/iriface
+link: pkg/binate/link cmd/bnas"
+INTINT_LIGHT_COST="native:33 bni:28 link:28"
+# A group's name names the variables its packages gather in (b_gp_<name>, ...).
+for b_w in $INTINT_LIGHT_GROUPS; do
+    case "$b_w" in
+    *:)
+        case "${b_w%:}" in
+        "" | [0-9]* | *[!A-Za-z0-9_]*)
+            echo "run.sh: INTINT_LIGHT_GROUPS: '${b_w%:}' is not a shell name" >&2
+            exit 2 ;;
+        esac ;;
+    esac
+done
 # intint_cost <table> <pkg>: pkg's cost in table, 1 if it is not listed.
 intint_cost() {
     for c_entry in $1; do
@@ -549,9 +567,21 @@ for pkg in $PACKAGES; do
         fi
         # A cheap package or an INTINT_WHOLE one: package-shard — it runs whole on ONE
         # shard, chosen by cost after the loop (INTINT_LIGHT_COST), with its skips and
-        # allow-list beside it.
-        INTINT_LIGHT_CANDS="$INTINT_LIGHT_CANDS
+        # allow-list beside it; a member of an INTINT_LIGHT_GROUPS group goes with its
+        # group, gathered here in b_gp_<name>, b_gs_<name> and b_go_<name>.
+        b_grp=""
+        b_cur=""
+        for b_w in $INTINT_LIGHT_GROUPS; do
+            case "$b_w" in *:) b_cur="${b_w%:}" ;; "$pkg") b_grp="$b_cur" ;; esac
+        done
+        if [ -n "$b_grp" ]; then
+            eval "b_gp_$b_grp=\"\${b_gp_$b_grp:-} \$pkg\""
+            eval "b_gs_$b_grp=\"\${b_gs_$b_grp:-}\$b_pkg_skips\""
+            eval "b_go_$b_grp=\"\${b_go_$b_grp:-}\$b_pkg_only\""
+        else
+            INTINT_LIGHT_CANDS="$INTINT_LIGHT_CANDS
 $(intint_cost "$INTINT_LIGHT_COST" "$pkg") $pkg|$b_pkg_skips|$b_pkg_only"
+        fi
         continue
     fi
 
@@ -767,9 +797,21 @@ $(intint_cost "$INTINT_LIGHT_COST" "$pkg") $pkg|$b_pkg_skips|$b_pkg_only"
     fi
 done
 
-# The int-int lane's light packages, by cost (INTINT_LIGHT_COST): each in turn to the
-# shard whose load so far is least -- of the shards that run no part, when there are
-# any -- this shard keeping its own.
+# The int-int lane's light groups and packages, by cost (INTINT_LIGHT_COST): each in
+# turn to the shard whose load so far is least -- of the shards that run no part, when
+# there are any -- this shard keeping its own.  A group that holds a light package is
+# one candidate, its packages, skips and allow-lists together.
+if [ "$BATCH_MODE" -eq 1 ] && [ "$SHARD_COUNT" -gt 0 ]; then
+    for b_w in $INTINT_LIGHT_GROUPS; do
+        case "$b_w" in *:) ;; *) continue ;; esac
+        b_cur="${b_w%:}"
+        eval "b_gp=\${b_gp_$b_cur:-}; b_gs=\${b_gs_$b_cur:-}; b_go=\${b_go_$b_cur:-}"
+        if [ -n "$b_gp" ]; then
+            INTINT_LIGHT_CANDS="$INTINT_LIGHT_CANDS
+$(intint_cost "$INTINT_LIGHT_COST" "$b_cur")$b_gp|$b_gs|$b_go"
+        fi
+    done
+fi
 if [ "$BATCH_MODE" -eq 1 ] && [ "$SHARD_COUNT" -gt 0 ] && [ -n "$INTINT_LIGHT_CANDS" ]; then
     # b_free is 1 when some shard runs no part; then only such shards take light packages.
     b_free=0
